@@ -23,14 +23,14 @@ internal static class FileTransfer
             try
             {
                 cancellation.ThrowIfCancellationRequested();
-                var files = SelectedFiles(foreground);
+                var files = await GetSelectedFilesStaAsync(foreground).WaitAsync(cancellation).ConfigureAwait(false);
                 if (files.Count == 0)
                 {
                     result = "Öndeki Dosya Gezgini penceresinde bir veya birkaç dosya seçin.";
                 }
                 else
                 {
-                    await Task.Run(() => SendFiles(tls, writeLock, files, cancellation, connection), cancellation);
+                    await SendFiles(tls, writeLock, files, cancellation, connection).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -38,12 +38,13 @@ internal static class FileTransfer
                 result = "Aktarım iptal edildi.";
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException
-                or COMException or RuntimeBinderException or ArgumentException or OverflowException)
+                or COMException or RuntimeBinderException or ArgumentException or OverflowException
+                or InvalidCastException or InvalidOperationException)
             {
                 result = "Seçili dosyalar okunamadı veya aktarım yarıda kaldı.";
             }
 
-            await WriteFrame(tls, writeLock, TextFrame(5, result), 4 + Encoding.UTF8.GetByteCount(result), connection);
+            await WriteFrame(tls, writeLock, TextFrame(5, result), 4 + Encoding.UTF8.GetByteCount(result), connection).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or SocketException or OperationCanceledException
             or ObjectDisposedException)
@@ -68,7 +69,8 @@ internal static class FileTransfer
             cancellation.ThrowIfCancellationRequested();
             var file = files[index];
             long length = lengths[index];
-            using var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read,
+            using var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
                 ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (input.Length != length) throw new IOException("Dosya değişti.");
 
@@ -111,30 +113,118 @@ internal static class FileTransfer
         finally { writeLock.Release(); }
     }
 
+    private static Task<List<FileInfo>> GetSelectedFilesStaAsync(IntPtr foreground)
+    {
+        var tcs = new TaskCompletionSource<List<FileInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { tcs.TrySetResult(SelectedFiles(foreground)); }
+            catch (Exception error) { tcs.TrySetException(error); }
+        })
+        {
+            IsBackground = true,
+            Name = "uzam-file-selection"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return tcs.Task;
+    }
+
     private static List<FileInfo> SelectedFiles(IntPtr foreground)
     {
         var className = new StringBuilder(64);
         GetClassName(foreground, className, className.Capacity);
-        if (className.ToString() is not ("CabinetWClass" or "ExploreWClass")) return [];
-        var tab = FindWindowEx(foreground, IntPtr.Zero, "ShellTabWindowClass", null);
+        string cls = className.ToString();
+        bool isExplorer = cls is "CabinetWClass" or "ExploreWClass";
+
         var shellType = Type.GetTypeFromProgID("Shell.Application");
         if (shellType is null || Activator.CreateInstance(shellType) is not { } shell) return [];
-        dynamic browsers = ((dynamic)shell).Windows();
-        foreach (dynamic browser in browsers)
+        dynamic? browsers = null;
+        try
         {
-            if (new IntPtr(Convert.ToInt64(browser.HWND)) != foreground) continue;
-            if (tab != IntPtr.Zero && GetBrowserTab((object)browser) != tab) continue;
-            dynamic selection = browser.Document.SelectedItems();
+            browsers = ((dynamic)shell).Windows();
+            if (isExplorer)
+            {
+                var tab = FindWindowEx(foreground, IntPtr.Zero, "ShellTabWindowClass", null);
+                List<FileInfo>? fallback = null;
+                foreach (dynamic browser in browsers)
+                {
+                    try
+                    {
+                        if (new IntPtr(Convert.ToInt64(browser.HWND)) != foreground) continue;
+                        var items = ExtractFiles(browser);
+                        if (tab == IntPtr.Zero || GetBrowserTab((object)browser) == tab)
+                            return items;
+                        if (fallback is null && items.Count > 0)
+                            fallback = items;
+                    }
+                    catch (Exception) { }
+                    finally
+                    {
+                        if (Marshal.IsComObject(browser)) Marshal.ReleaseComObject(browser);
+                    }
+                }
+                return fallback ?? [];
+            }
+
+            // If user clicked Uzam Host window after selecting files in Explorer, check the first Explorer window with a selection.
+            GetWindowThreadProcessId(foreground, out uint pid);
+            if (pid == Environment.ProcessId)
+            {
+                foreach (dynamic browser in browsers)
+                {
+                    try
+                    {
+                        var items = ExtractFiles(browser);
+                        if (items.Count > 0) return items;
+                    }
+                    catch (Exception) { }
+                    finally
+                    {
+                        if (Marshal.IsComObject(browser)) Marshal.ReleaseComObject(browser);
+                    }
+                }
+            }
+            return [];
+        }
+        finally
+        {
+            if (browsers is not null && Marshal.IsComObject(browsers)) Marshal.ReleaseComObject(browsers);
+            if (Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+        }
+    }
+
+    private static List<FileInfo> ExtractFiles(dynamic browser)
+    {
+        dynamic? document = null;
+        dynamic? selection = null;
+        try
+        {
+            document = browser.Document;
+            if (document is null) return [];
+            selection = document.SelectedItems();
             var files = new List<FileInfo>();
             foreach (dynamic item in selection)
             {
-                if (!item.IsFileSystem || item.IsFolder) continue;
-                string path = item.Path;
-                if (Path.IsPathFullyQualified(path)) files.Add(new FileInfo(path));
+                try
+                {
+                    if (!item.IsFileSystem || item.IsFolder) continue;
+                    string path = item.Path;
+                    if (Path.IsPathFullyQualified(path) && File.Exists(path))
+                        files.Add(new FileInfo(path));
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+                }
             }
             return files;
         }
-        return [];
+        finally
+        {
+            if (selection is not null && Marshal.IsComObject(selection)) Marshal.ReleaseComObject(selection);
+            if (document is not null && Marshal.IsComObject(document)) Marshal.ReleaseComObject(document);
+        }
     }
 
     internal static IntPtr GetBrowserTab(object browser)
@@ -166,4 +256,7 @@ internal static class FileTransfer
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string? title);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 }

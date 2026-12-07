@@ -169,6 +169,13 @@ public final class JarvisLaunchActivity extends Activity {
     private void startJarvisFlow() {
         if (dismissed) return;
         boolean en = UzamPrefs.isEnglish(this);
+        if (!UzamPrefs.isJarvisFeatureEnabled(this)) {
+            orbView.setAmplitude(0.1f);
+            captionView.setText(en ? "Jarvis is disabled in Settings." : "Jarvis ayarlardan kapalı.");
+            openAppButton.setVisibility(View.GONE);
+            scheduleAutoClose(1600);
+            return;
+        }
         if (!RemoteActivity.isSessionReady()) {
             orbView.setAmplitude(0.15f);
             captionView.setText(en ? "Not connected to PC." : "Bilgisayara bağlı değil.");

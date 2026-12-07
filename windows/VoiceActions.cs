@@ -310,7 +310,7 @@ internal sealed partial class HostWindow
             var command = await Voice.Interpret(transcript, timeout.Token);
             timeout.Token.ThrowIfCancellationRequested();
             result = await ExecuteVoice(command, brightnessWriter, timeout.Token);
-            status.Text = $"Sesli ({Voice.BackendSummary}, {Voice.LastElapsedMs} ms): \"{transcript}\" → {command.Action}";
+            SetStatus($"Sesli ({Voice.BackendSummary}, {Voice.LastElapsedMs} ms): \"{transcript}\" → {command.Action}");
         }
         catch (OperationCanceledException) when (connection.IsCancellationRequested || voiceCancel.IsCancellationRequested)
         {

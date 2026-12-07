@@ -175,6 +175,64 @@ final class UzamPrefs {
         prefs(context).edit().putBoolean("jarvis_reply_voice", value).apply();
     }
 
+    static boolean isPresentationVolumeSwapped(Context context) {
+        return prefs(context).getBoolean("presentation_volume_swapped", false);
+    }
+
+    static void setPresentationVolumeSwapped(Context context, boolean value) {
+        prefs(context).edit().putBoolean("presentation_volume_swapped", value).apply();
+    }
+
+    static boolean isVoiceCommandEnabled(Context context) {
+        return prefs(context).getBoolean("voice_command_enabled", true);
+    }
+
+    static void setVoiceCommandEnabled(Context context, boolean value) {
+        prefs(context).edit().putBoolean("voice_command_enabled", value).apply();
+    }
+
+    static boolean isJarvisFeatureEnabled(Context context) {
+        return prefs(context).getBoolean("jarvis_feature_enabled", true);
+    }
+
+    static void setJarvisFeatureEnabled(Context context, boolean value) {
+        prefs(context).edit().putBoolean("jarvis_feature_enabled", value).apply();
+    }
+
+    static boolean isYouTubeSeekBackForwardEnabled(Context context) {
+        return prefs(context).getBoolean("youtube_seek_back_forward", false);
+    }
+
+    static void setYouTubeSeekBackForwardEnabled(Context context, boolean value) {
+        prefs(context).edit().putBoolean("youtube_seek_back_forward", value).apply();
+    }
+
+    static boolean isAutoRotateEnabled(Context context) {
+        return prefs(context).getBoolean("auto_rotate", true);
+    }
+
+    static void setAutoRotateEnabled(Context context, boolean enabled, boolean currentlyPortrait) {
+        SharedPreferences.Editor editor = prefs(context).edit().putBoolean("auto_rotate", enabled);
+        if (!enabled) {
+            editor.putBoolean("locked_portrait", currentlyPortrait);
+        }
+        editor.apply();
+    }
+
+    static boolean isLockedPortrait(Context context) {
+        return prefs(context).getBoolean("locked_portrait", false);
+    }
+
+    static void applyOrientation(android.app.Activity activity) {
+        if (isAutoRotateEnabled(activity)) {
+            activity.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
+        } else {
+            activity.setRequestedOrientation(isLockedPortrait(activity)
+                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        }
+    }
+
     static String t(Context context, String tr, String en) {
         return isEnglish(context) ? en : tr;
     }

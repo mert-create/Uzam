@@ -4,10 +4,13 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import java.lang.ref.WeakReference;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.GestureDetector;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -40,7 +43,13 @@ import javax.net.ssl.X509TrustManager;
 public final class RemoteActivity extends Activity {
     static final String EXTRA_TRIGGER_JARVIS = "com.nexora.remote.TRIGGER_JARVIS";
     private static final int MAX_URL_BYTES = 2048;
-    private static final int SHORTCUT_PROTOCOL = 23;
+    private static final int SHORTCUT_PROTOCOL = 25;
+    private static final int PRESENTATION_ACTION = 49;
+    private static final int PRESENTATION_GOTO = 50;
+    private static final int PRESENTATION_UPLOAD_FILE = 51;
+    private static final int MAX_PRESENTATION_FILE_BYTES = 150 * 1024 * 1024;
+    private static final byte[] PRESENTATION_UPLOAD_SENTINEL = new byte[0];
+    private static final byte[] MOVE_SENTINEL = new byte[0];
     private static final int VOICE_COMMAND = 46;
     private static final int VOICE_CANCEL_COMMAND = 47;
     private static final int TASK_VIEW_COMMAND = 48;
@@ -60,8 +69,12 @@ public final class RemoteActivity extends Activity {
     private Button fileTransferButton;
     private android.widget.ImageButton settingsButton;
     private Button pageButton;
+    private Button presentationButton;
     private Button usbButton;
     private LinearLayout rootLayout;
+    private LinearLayout topBarLayout;
+    private LinearLayout headerLayout;
+    private LinearLayout portraitActionRow;
     private LinearLayout connectionRowLayout;
     private LinearLayout shortcutGridLayout;
     private View touchpadView;
@@ -101,6 +114,13 @@ public final class RemoteActivity extends Activity {
     private static final int BUILT_IN_COUNT = (int) java.util.Arrays.stream(BUILT_IN_COMMANDS)
             .filter(command -> command != 0).count();
     private static Session session;
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static WeakReference<PresentationListener> presentationListener = new WeakReference<>(null);
+
+    interface PresentationListener {
+        void onConnectionChanged(boolean connected);
+        void onPresentationFrames(PresentationState state, Bitmap current, Bitmap next);
+    }
     private EditText address;
     private Button connect;
     private TextView status;
@@ -124,6 +144,11 @@ public final class RemoteActivity extends Activity {
     private boolean doubleTapPending;
     private float dragX;
     private float dragY;
+    private float moveCarryX;
+    private float moveCarryY;
+    private float cachedPointerMult = 1.225f;
+    private boolean cachedTapToClick = true;
+    private boolean cachedNaturalScroll;
     private final android.os.Handler screenshotTapHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private Session pendingSnipSession;
     private final Runnable openSnippingTool = () -> {
@@ -155,6 +180,7 @@ public final class RemoteActivity extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        UzamPrefs.applyOrientation(this);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         rootLayout = layout;
@@ -167,9 +193,11 @@ public final class RemoteActivity extends Activity {
             getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
             getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
             getWindow().setNavigationBarContrastEnforced(false);
+            getWindow().getDecorView().setSystemUiVisibility(UzamPrefs.getTheme(this).light
+                    ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
             layout.setOnApplyWindowInsetsListener((view, insets) -> {
-                var safe = insets.getInsets(WindowInsets.Type.statusBars()
-                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.tappableElement());
+                var safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
                 var keyboard = insets.getInsets(WindowInsets.Type.ime());
                 view.setPadding(padding + safe.left, verticalPadding + safe.top,
                         padding + safe.right, verticalPadding + Math.max(safe.bottom, keyboard.bottom));
@@ -180,8 +208,8 @@ public final class RemoteActivity extends Activity {
         boolean en = UzamPrefs.isEnglish(this);
         layout.setBackgroundColor(theme.bg);
 
-        // TOP BAR: [ Kısayollar ▾ (weight 1) ] [ 1/2 › ] [ ⚙ Ayarlar ]
         LinearLayout topBar = new LinearLayout(this);
+        topBarLayout = topBar;
         topBar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         int closedGap = Math.round(2 * density);
         boolean expanded = state != null
@@ -240,13 +268,23 @@ public final class RemoteActivity extends Activity {
         pad.setBackground(touchpadBackground());
         layout.addView(pad, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        // PORTRAIT-ONLY ACTION ROW
+        portraitActionRow = new LinearLayout(this);
+        portraitActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        portraitActionRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        portraitActionRow.setVisibility(View.GONE);
+        var portraitActionParams = new LinearLayout.LayoutParams(-1, Math.round(40 * density));
+        portraitActionParams.topMargin = Math.round(4 * density);
+        layout.addView(portraitActionRow, portraitActionParams);
+
         // BOTTOM BAR:
-        // Far Left: [ ⚙ Ayarlar ] [ Bağlantı › ] [ IP | Bağlan | USB ] [ status (weight 1) ]
-        // Right side: [ Klavye ] [ Enter ] [ Dosyayı Telefona Al ] [ Mic ] [ Jarvis ]
+        // Landscape: [ ⚙ ] [ Bağlantı › ] [ IP | Bağlan | USB ] [ status (weight 1) ] [ Klavye ] [ Enter ] [ Dosyayı Telefona Al ] [ Mic ] [ Jarvis ]
+        // Portrait:  [ ⚙ ] [ Bağlantı › ] [ status / IP|Bağlan|USB inline to the right ]
         LinearLayout header = new LinearLayout(this);
+        headerLayout = header;
         header.setGravity(android.view.Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(-1, Math.round(40 * density));
-        headerParams.topMargin = Math.round(3 * density);
+        headerParams.topMargin = Math.round(4 * density);
 
         settingsButton = new android.widget.ImageButton(this);
         settingsButton.setImageResource(R.drawable.ic_settings);
@@ -312,7 +350,15 @@ public final class RemoteActivity extends Activity {
             if (session == null) startConnection("127.0.0.1", "USB");
         });
 
-        // Right-side controls in exact order: 1. Klavye, 2. Enter, 3. Dosyayı Telefona Al, 4. Konuşma, 5. Jarvis
+        // Right-side controls: Sunum, Klavye, Enter, Dosyayı Telefona Al, Konuşma, Jarvis
+        presentationButton = shortcutButton(en ? "Slides" : "Sunum", theme.button);
+        presentationButton.setMinWidth(Math.round(60 * density));
+        presentationButton.setOnClickListener(view ->
+                startActivity(new android.content.Intent(this, PresentationActivity.class)));
+        var presentationParams = new LinearLayout.LayoutParams(-2, -1);
+        presentationParams.setMarginStart(Math.round(6 * density));
+        header.addView(presentationButton, presentationParams);
+
         keyboardButton = shortcutButton(en ? "Keyboard" : "Klavye", theme.button);
         var kbParams = new LinearLayout.LayoutParams(-2, -1);
         kbParams.setMarginStart(Math.round(6 * density));
@@ -401,7 +447,7 @@ public final class RemoteActivity extends Activity {
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent event) { return true; }
             @Override public boolean onSingleTapConfirmed(MotionEvent event) {
-                return UzamPrefs.isTapToClickEnabled(RemoteActivity.this) && send(2, 0, 0);
+                return cachedTapToClick && send(2, 0, 0);
             }
             @Override public boolean onDoubleTapEvent(MotionEvent event) {
                 if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -412,16 +458,214 @@ public final class RemoteActivity extends Activity {
                 return true;
             }
             @Override public boolean onScroll(MotionEvent start, MotionEvent current, float dx, float dy) {
-                float mult = UzamPrefs.getPointerMultiplier(RemoteActivity.this);
-                return current.getPointerCount() == 1 && send(1, -dx * mult, -dy * mult);
+                return current.getPointerCount() == 1 && sendSmoothMove(-dx * cachedPointerMult, -dy * cachedPointerMult);
             }
         });
+        refreshCachedTouchPrefs();
         pad.setOnTouchListener((view, event) -> handleTouch(gestures, event, density));
+        applyOrientationLayout();
+    }
+
+    private void refreshCachedTouchPrefs() {
+        cachedPointerMult = UzamPrefs.getPointerMultiplier(this);
+        cachedTapToClick = UzamPrefs.isTapToClickEnabled(this);
+        cachedNaturalScroll = UzamPrefs.isNaturalScrollEnabled(this);
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyOrientationLayout();
+    }
+
+    private boolean isPortrait() {
+        return getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+    }
+
+    private static void detachView(View view) {
+        if (view != null && view.getParent() instanceof android.view.ViewGroup parent) {
+            parent.removeView(view);
+        }
+    }
+
+    private void applyOrientationLayout() {
+        boolean portrait = isPortrait();
+        float density = getResources().getDisplayMetrics().density;
+        int gap = Math.round((portrait ? 5 : 6) * density);
+        int rowHeight = Math.round(40 * density);
+        boolean en = UzamPrefs.isEnglish(this);
+
+        if (topBarLayout != null) topBarLayout.setVisibility(View.VISIBLE);
+        if (shortcutGridLayout != null) {
+            boolean showGrid = shortcutsToggle != null && shortcutsToggle.isSelected();
+            shortcutGridLayout.setVisibility(showGrid ? View.VISIBLE : View.GONE);
+            if (pageButton != null && savedShortcuts != null) {
+                showShortcuts(shortcutGridLayout, pageButton, savedShortcuts);
+            }
+        }
+
+        // Keep connectionRowLayout inline right next to connectionToggleButton in both orientations
+        if (connectionRowLayout != null) {
+            var connLp = new LinearLayout.LayoutParams(0, -1, portrait ? 1f : 2f);
+            connLp.setMarginStart(Math.round((portrait ? 4 : 6) * density));
+            connectionRowLayout.setLayoutParams(connLp);
+        }
+        if (address != null) {
+            address.setTextSize(portrait ? 13 : 14);
+            address.setHint(portrait ? "IP" : "Windows IP");
+        }
+        int connBtnPad = Math.round((portrait ? 6 : 8) * density);
+        if (connect != null) {
+            connect.setPadding(connBtnPad, 0, connBtnPad, 0);
+            connect.setTextSize(portrait ? 11.5f : 12f);
+        }
+        if (usbButton != null) {
+            usbButton.setPadding(connBtnPad, 0, connBtnPad, 0);
+            usbButton.setTextSize(portrait ? 11.5f : 12f);
+        }
+        if (connectionToggleButton != null) {
+            connectionToggleButton.setPadding(connBtnPad, 0, connBtnPad, 0);
+            connectionToggleButton.setTextSize(portrait ? 11.5f : 12f);
+        }
+
+        if (headerLayout != null && portraitActionRow != null) {
+            detachView(presentationButton);
+            detachView(keyboardButton);
+            detachView(enterButton);
+            detachView(fileTransferButton);
+            detachView(voiceButton);
+            detachView(jarvisButton);
+
+            if (portrait) {
+                if (presentationButton != null) {
+                    presentationButton.setPadding(Math.round(10 * density), 0, Math.round(10 * density), 0);
+                    presentationButton.setTextSize(12f);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(presentationButton, lp);
+                }
+                portraitActionRow.setVisibility(View.VISIBLE);
+                int compactPad = Math.round(4 * density);
+                if (keyboardButton != null) {
+                    keyboardButton.setVisibility(View.VISIBLE);
+                    keyboardButton.setPadding(compactPad, 0, compactPad, 0);
+                    portraitActionRow.addView(keyboardButton, new LinearLayout.LayoutParams(0, -1, 1.1f));
+                }
+                if (enterButton != null) {
+                    enterButton.setVisibility(View.VISIBLE);
+                    enterButton.setMinimumWidth(0);
+                    enterButton.setMinWidth(0);
+                    enterButton.setPadding(compactPad, 0, compactPad, 0);
+                    var lp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+                    lp.setMarginStart(gap);
+                    portraitActionRow.addView(enterButton, lp);
+                }
+                if (fileTransferButton != null) {
+                    fileTransferButton.setVisibility(View.VISIBLE);
+                    fileTransferButton.setText(en ? "Get File" : "Dosya Al");
+                    fileTransferButton.setPadding(compactPad, 0, compactPad, 0);
+                    var lp = new LinearLayout.LayoutParams(0, -1, 1.25f);
+                    lp.setMarginStart(gap);
+                    portraitActionRow.addView(fileTransferButton, lp);
+                }
+                if (voiceButton != null) {
+                    var lp = new LinearLayout.LayoutParams(rowHeight, rowHeight);
+                    lp.setMarginStart(gap);
+                    portraitActionRow.addView(voiceButton, lp);
+                }
+                if (jarvisButton != null) {
+                    jarvisButton.setPadding(compactPad, 0, compactPad, 0);
+                    var lp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+                    lp.setMarginStart(gap);
+                    portraitActionRow.addView(jarvisButton, lp);
+                }
+            } else {
+                portraitActionRow.setVisibility(View.GONE);
+                int btnPad = Math.round(6 * density);
+                if (presentationButton != null) {
+                    presentationButton.setVisibility(View.VISIBLE);
+                    presentationButton.setPadding(btnPad, 0, btnPad, 0);
+                    presentationButton.setTextSize(12f);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(presentationButton, lp);
+                }
+                if (keyboardButton != null) {
+                    keyboardButton.setVisibility(View.VISIBLE);
+                    keyboardButton.setPadding(btnPad, 0, btnPad, 0);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(keyboardButton, lp);
+                }
+                if (enterButton != null) {
+                    enterButton.setVisibility(View.VISIBLE);
+                    int enterMinWidth = Math.round(88 * density);
+                    enterButton.setMinimumWidth(enterMinWidth);
+                    enterButton.setMinWidth(enterMinWidth);
+                    enterButton.setPadding(Math.round(24 * density), 0, Math.round(24 * density), 0);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(enterButton, lp);
+                }
+                if (fileTransferButton != null) {
+                    fileTransferButton.setVisibility(View.VISIBLE);
+                    fileTransferButton.setText(en ? "Get File" : "Dosyayı Telefona Al");
+                    fileTransferButton.setPadding(btnPad, 0, btnPad, 0);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(fileTransferButton, lp);
+                }
+                if (voiceButton != null) {
+                    var lp = new LinearLayout.LayoutParams(rowHeight, rowHeight);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(voiceButton, lp);
+                }
+                if (jarvisButton != null) {
+                    jarvisButton.setPadding(btnPad, 0, btnPad, 0);
+                    var lp = new LinearLayout.LayoutParams(-2, -1);
+                    lp.setMarginStart(gap);
+                    headerLayout.addView(jarvisButton, lp);
+                }
+            }
+        }
+
+        boolean connOpen = connectionRowLayout != null && connectionRowLayout.getVisibility() == View.VISIBLE;
+        if (status != null) {
+            status.setVisibility(portrait && connOpen ? View.GONE : View.VISIBLE);
+        }
+        if (presentationButton != null) {
+            presentationButton.setVisibility(portrait && connOpen ? View.GONE : View.VISIBLE);
+        }
+        applyVoiceAndJarvisVisibility();
+    }
+
+    private void applyVoiceAndJarvisVisibility() {
+        boolean voiceAllowed = UzamPrefs.isVoiceCommandEnabled(this);
+        boolean jarvisAllowed = UzamPrefs.isJarvisFeatureEnabled(this);
+        if (voiceButton != null) {
+            voiceButton.setVisibility(voiceAllowed ? View.VISIBLE : View.GONE);
+        }
+        if (!voiceAllowed) {
+            if (voiceInput != null && voiceInput.isListening()) voiceInput.cancel();
+            if (session != null && session.voicePending) cancelPendingVoice(session, null);
+        }
+        if (jarvisButton != null) {
+            jarvisButton.setVisibility(jarvisAllowed ? View.VISIBLE : View.GONE);
+        }
+        if (!jarvisAllowed && jarvisEnabled) {
+            jarvisEnabled = false;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("jarvis_enabled", false).apply();
+            if (jarvisWakeWord != null) jarvisWakeWord.stop();
+            refreshJarvisButton();
+        }
     }
 
     private void setConnectionPanelExpanded(boolean open) {
         if (connectionRowLayout == null || connectionToggleButton == null) return;
         connectionRowLayout.setVisibility(open ? View.VISIBLE : View.GONE);
+        boolean hideSide = isPortrait() && open;
+        if (status != null) status.setVisibility(hideSide ? View.GONE : View.VISIBLE);
+        if (presentationButton != null) presentationButton.setVisibility(hideSide ? View.GONE : View.VISIBLE);
         boolean en = UzamPrefs.isEnglish(this);
         connectionToggleButton.setText(open
                 ? (en ? "Connect ‹" : "Bağlantı ‹")
@@ -429,9 +673,14 @@ public final class RemoteActivity extends Activity {
     }
 
     private void applyThemeAndLanguage() {
+        refreshCachedTouchPrefs();
         UzamPrefs.Theme theme = UzamPrefs.getTheme(this);
         boolean en = UzamPrefs.isEnglish(this);
         if (rootLayout != null) rootLayout.setBackgroundColor(theme.bg);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().getDecorView().setSystemUiVisibility(theme.light
+                    ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
+        }
         if (touchpadView != null) touchpadView.setBackground(touchpadBackground());
         if (status != null) {
             status.setTextColor(theme.text);
@@ -463,7 +712,7 @@ public final class RemoteActivity extends Activity {
         }
         if (enterButton != null) styleButton(enterButton, theme.button);
         if (fileTransferButton != null) {
-            fileTransferButton.setText(en ? "Get File" : "Dosyayı Telefona Al");
+            fileTransferButton.setText(en ? "Get File" : (isPortrait() ? "Dosya Al" : "Dosyayı Telefona Al"));
             styleButton(fileTransferButton, theme.button);
         }
         if (settingsButton != null) {
@@ -471,6 +720,10 @@ public final class RemoteActivity extends Activity {
             settingsButton.setContentDescription(en ? "Settings" : "Ayarlar");
         }
         if (pageButton != null) styleButton(pageButton, theme.button);
+        if (presentationButton != null) {
+            presentationButton.setText(en ? "Slides" : "Sunum");
+            styleButton(presentationButton, theme.button);
+        }
         if (shortcutsToggle != null) {
             boolean open = shortcutGridLayout != null && shortcutGridLayout.getVisibility() == View.VISIBLE;
             shortcutsToggle.setText(open
@@ -483,10 +736,12 @@ public final class RemoteActivity extends Activity {
         }
         refreshVoiceButton();
         refreshJarvisButton();
+        applyVoiceAndJarvisVisibility();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        UzamPrefs.applyOrientation(this);
         applyThemeAndLanguage();
     }
 
@@ -617,7 +872,7 @@ public final class RemoteActivity extends Activity {
         }
         startForegroundService(new android.content.Intent(this, ConnectionService.class));
         session = new Session(getApplicationContext(), host, transport);
-        connect.setText("Kes");
+        connect.setText(UzamPrefs.t(this, "Kes", "Disconnect"));
         status.setText(transport + " üzerinden bağlanıyor…");
         new Thread(session, "nexora-connection").start();
     }
@@ -628,6 +883,8 @@ public final class RemoteActivity extends Activity {
         if (action == MotionEvent.ACTION_DOWN) {
             releaseDrag();
             doubleTapPending = false;
+            moveCarryX = 0f;
+            moveCarryY = 0f;
             gestureFingers = 1;
             fingerLifted = false;
             twoFingerTap = false;
@@ -639,7 +896,11 @@ public final class RemoteActivity extends Activity {
                 int slop = ViewConfiguration.get(this).getScaledTouchSlop();
                 if (dx * dx + dy * dy > slop * slop) {
                     doubleTapPending = false;
-                    if (send(19, 0, 0)) dragSession = session;
+                    if (send(19, 0, 0)) {
+                        dragSession = session;
+                        dragX = event.getX();
+                        dragY = event.getY();
+                    }
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
                     || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -649,13 +910,14 @@ public final class RemoteActivity extends Activity {
         }
         if (dragSession != null) {
             if (action == MotionEvent.ACTION_MOVE && count == 1 && dragSession == session) {
-                float mult = UzamPrefs.getPointerMultiplier(this);
-                send(1, (event.getX() - dragX) * mult, (event.getY() - dragY) * mult);
+                sendSmoothMove((event.getX() - dragX) * cachedPointerMult, (event.getY() - dragY) * cachedPointerMult);
                 dragX = event.getX();
                 dragY = event.getY();
+                return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
                     || action == MotionEvent.ACTION_POINTER_DOWN) {
                 releaseDrag();
+                return true;
             }
         }
         if (gestureFingers == 1 && action != MotionEvent.ACTION_POINTER_DOWN) {
@@ -707,7 +969,7 @@ public final class RemoteActivity extends Activity {
                 checkTapMovement(event, slop);
                 float step = 24 * density;
                 int ticks = Math.max(-127, Math.min(127, (int) (travelY / step)));
-                int scrollDir = UzamPrefs.isNaturalScrollEnabled(this) ? -ticks : ticks;
+                int scrollDir = cachedNaturalScroll ? -ticks : ticks;
                 if (ticks != 0 && send(4, scrollDir, 0)) {
                     twoFingerTap = false;
                     travelY -= ticks * step;
@@ -821,17 +1083,21 @@ public final class RemoteActivity extends Activity {
         int pages = shortcutPageCount(saved);
         page.setText((shortcutPage + 1) + "/" + pages + " ›");
         page.setVisibility(pages > 1 ? View.VISIBLE : View.GONE);
+        boolean portrait = isPortrait();
+        int rows = portrait ? 6 : SHORTCUT_ROWS;
+        int columns = portrait ? 4 : SHORTCUT_COLUMNS;
         float density = getResources().getDisplayMetrics().density;
         int gap = Math.round(4 * density);
+        int rowHeight = Math.round((portrait ? 34 : 38) * density);
         int slot = shortcutPage * SHORTCUT_ROWS * SHORTCUT_COLUMNS;
 
-        for (int line = 0; line < SHORTCUT_ROWS; line++) {
+        for (int line = 0; line < rows; line++) {
             LinearLayout row = new LinearLayout(this);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, Math.round(38 * density));
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, rowHeight);
             rowParams.topMargin = Math.round(2 * density);
-            if (line == SHORTCUT_ROWS - 1) rowParams.bottomMargin = Math.round(2 * density);
+            if (line == rows - 1) rowParams.bottomMargin = Math.round(2 * density);
             grid.addView(row, rowParams);
-            for (int column = 0; column < SHORTCUT_COLUMNS; column++, slot++) {
+            for (int column = 0; column < columns; column++, slot++) {
                 int position = slot;
                 int source = getPreferences(MODE_PRIVATE).getInt("shortcut_slot_" + position, position);
                 int command = source < BUILT_IN_COMMANDS.length ? BUILT_IN_COMMANDS[source] : 0;
@@ -871,10 +1137,17 @@ public final class RemoteActivity extends Activity {
             Button button = shortcutButton(label, theme.accent);
             button.setSingleLine(false);
             button.setMaxLines(2);
+            if (isPortrait()) {
+                button.setTextSize(11);
+                int pad = Math.round(4 * getResources().getDisplayMetrics().density);
+                button.setPadding(pad, 0, pad, 0);
+            }
             button.setOnClickListener(view -> {
                 if (command == SHUTDOWN_COMMAND) confirmShutdown();
                 else if (command == SNIPPING_COMMAND) handleScreenshotTap();
                 else if (command == 39) showBrightnessSlider();
+                else if (command == 24 || command == 33)
+                    send(command, UzamPrefs.isYouTubeSeekBackForwardEnabled(this) ? 1 : 0, 0);
                 else if (!send(command, 0, 0) && command == 40)
                     status.setText(UzamPrefs.t(this, "Bağlantıyı almak için bilgisayara bağlanın.", "Connect to PC to get browser link."));
             });
@@ -1042,11 +1315,24 @@ public final class RemoteActivity extends Activity {
         return packet;
     }
 
+    private boolean sendSmoothMove(float dx, float dy) {
+        Session active = session;
+        if (active == null || !active.ready) return false;
+        moveCarryX += dx;
+        moveCarryY += dy;
+        int ix = (int) moveCarryX;
+        int iy = (int) moveCarryY;
+        if (ix == 0 && iy == 0) return true;
+        moveCarryX -= ix;
+        moveCarryY -= iy;
+        return active.offerMove(ix, iy);
+    }
+
     private boolean send(int command, float dx, float dy) {
         return enqueue(new byte[] {(byte) command, motion(dx), motion(dy)});
     }
 
-    private boolean enqueue(byte[] packet) {
+    private static boolean enqueue(byte[] packet) {
         Session active = session;
         if (active == null || !active.ready) return false;
         return active.commands.offer(packet);
@@ -1059,6 +1345,7 @@ public final class RemoteActivity extends Activity {
     private void end(Session active, String message) {
         if (session != active) return;
         session = null;
+        active.endPresentation();
         cancelPendingSnip();
         shutdownSession = null;
         RemoteWidgetProvider.refresh(this);
@@ -1068,7 +1355,7 @@ public final class RemoteActivity extends Activity {
         }
         active.close();
         stopService(new android.content.Intent(this, ConnectionService.class));
-        connect.setText("Bağlan");
+        connect.setText(UzamPrefs.t(this, "Bağlan", "Connect"));
         finishFileTransfer(message);
     }
 
@@ -1079,19 +1366,25 @@ public final class RemoteActivity extends Activity {
 
     private void requestFiles() {
         if (Build.VERSION.SDK_INT < 29) {
-            status.setText("İndirilenler’e dosya almak için Android 10 veya üzeri gerekir.");
+            String msg = "İndirilenler’e dosya almak için Android 10 veya üzeri gerekir.";
+            status.setText(msg);
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
         Session active = session;
         if (active == null || !active.ready) {
-            status.setText("Dosya almak için bilgisayara bağlanın.");
+            String msg = UzamPrefs.t(this, "Dosya almak için bilgisayara bağlanın.", "Connect to PC to receive files.");
+            status.setText(msg);
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
         if (active.files == null) {
             active.files = new IncomingFiles(getApplicationContext(), active.commands);
             if (!send(IncomingFiles.START, 0, 0)) {
                 active.files = null;
-                status.setText("Dosya isteği gönderilemedi. Tekrar deneyin.");
+                String msg = UzamPrefs.t(this, "Dosya isteği gönderilemedi. Tekrar deneyin.", "Could not send file request.");
+                status.setText(msg);
+                android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show();
                 return;
             }
         }
@@ -1143,6 +1436,63 @@ public final class RemoteActivity extends Activity {
     static boolean isSessionReady() {
         Session active = session;
         return active != null && active.ready;
+    }
+
+    static void setPresentationListener(PresentationListener listener) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> setPresentationListener(listener));
+            return;
+        }
+        presentationListener = new WeakReference<>(listener);
+        if (listener == null) return;
+        Session active = session;
+        boolean connected = active != null && active.ready;
+        listener.onConnectionChanged(connected);
+        if (connected) {
+            active.latestPresentation.deliver(listener);
+            active.syncPresentationWatch.run();
+        }
+    }
+
+    static void clearPresentationListener(PresentationListener listener) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> clearPresentationListener(listener));
+            return;
+        }
+        if (presentationListener.get() == listener) {
+            presentationListener.clear();
+            if (session != null && session.ready) session.syncPresentationWatch.run();
+        }
+    }
+
+    static boolean sendPresentationAction(int action, int param) {
+        return action >= 1 && action <= 13 && param >= 0 && param <= 255
+                && enqueue(new byte[] {PRESENTATION_ACTION, (byte) action, (byte) param});
+    }
+
+    static boolean sendPresentationGoto(int slide) {
+        return slide > 0 && slide <= 65535
+                && enqueue(new byte[] {PRESENTATION_GOTO, (byte) (slide >>> 8), (byte) slide});
+    }
+
+    static boolean sendPresentationFile(java.io.File file, String displayName,
+            java.util.function.Consumer<Boolean> onComplete) {
+        Session active = session;
+        if (active == null || !active.ready || file == null || !file.isFile() || displayName == null) return false;
+        byte[] nameBytes = displayName.getBytes(StandardCharsets.UTF_8);
+        long length = file.length();
+        if (nameBytes.length == 0 || nameBytes.length > 255 || length <= 0 || length > MAX_PRESENTATION_FILE_BYTES)
+            return false;
+        Session.PendingSlideUpload upload = new Session.PendingSlideUpload(file, nameBytes, (int) length, onComplete);
+        if (!active.pendingSlideUpload.compareAndSet(null, upload)) return false;
+        if (active.commands.offer(PRESENTATION_UPLOAD_SENTINEL)) return true;
+        active.pendingSlideUpload.compareAndSet(upload, null);
+        return false;
+    }
+
+    static boolean sendPresentationMedia(int opcode) {
+        return (opcode == 12 || opcode == 11 || opcode == 27 || opcode == 28)
+                && enqueue(new byte[] {(byte) opcode, 0, 0});
     }
 
     static boolean sendVoiceFromOverlay(String transcript, java.util.function.Consumer<String> callback) {
@@ -1263,6 +1613,10 @@ public final class RemoteActivity extends Activity {
     private void handleJarvisIntent(android.content.Intent intent) {
         if (intent == null || !intent.getBooleanExtra(EXTRA_TRIGGER_JARVIS, false)) return;
         intent.removeExtra(EXTRA_TRIGGER_JARVIS);
+        if (!UzamPrefs.isJarvisFeatureEnabled(this)) {
+            status.setText(UzamPrefs.t(this, "Jarvis ayarlardan kapalı.", "Jarvis is disabled in Settings."));
+            return;
+        }
         Session active = session;
         if (active != null && active.ready) {
             voiceHandler.post(this::startVoiceCommand);
@@ -1434,12 +1788,20 @@ public final class RemoteActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        if (jarvisEnabled && jarvisWakeWord != null
+        if (jarvisEnabled && UzamPrefs.isJarvisFeatureEnabled(this) && jarvisWakeWord != null
                 && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             if (!jarvisWakeWord.isEnabled()) jarvisWakeWord.start();
             else jarvisWakeWord.resume();
         }
+    }
+
+    @Override protected void onPause() {
+        releaseDrag();
+        doubleTapPending = false;
+        moveCarryX = 0f;
+        moveCarryY = 0f;
+        super.onPause();
     }
 
     @Override protected void onStop() {
@@ -1473,12 +1835,56 @@ public final class RemoteActivity extends Activity {
     }
 
     private static final class Session implements Runnable {
-        private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         private final android.content.Context context;
         final String host;
         final String transport;
-        final ArrayBlockingQueue<byte[]> commands = new ArrayBlockingQueue<>(48);
+        final ArrayBlockingQueue<byte[]> commands = new ArrayBlockingQueue<>(256);
         final ArrayBlockingQueue<Boolean> decision = new ArrayBlockingQueue<>(1);
+        private final Object moveLock = new Object();
+        private int queuedMoveX;
+        private int queuedMoveY;
+        private boolean moveScheduled;
+
+        boolean offerMove(int dx, int dy) {
+            boolean enqueueSentinel;
+            synchronized (moveLock) {
+                queuedMoveX = Math.max(-4096, Math.min(4096, queuedMoveX + dx));
+                queuedMoveY = Math.max(-4096, Math.min(4096, queuedMoveY + dy));
+                enqueueSentinel = !moveScheduled;
+                if (enqueueSentinel) moveScheduled = true;
+            }
+            if (enqueueSentinel && !commands.offer(MOVE_SENTINEL)) {
+                synchronized (moveLock) { moveScheduled = false; }
+                return false;
+            }
+            return true;
+        }
+
+        private void flushCoalescedMove(java.io.OutputStream output) throws IOException {
+            int dx, dy;
+            synchronized (moveLock) {
+                dx = queuedMoveX;
+                dy = queuedMoveY;
+                queuedMoveX = 0;
+                queuedMoveY = 0;
+                moveScheduled = false;
+            }
+            if (dx == 0 && dy == 0) return;
+            // Pack large flicks into 3-byte move packets and send in a single TLS write.
+            int steps = Math.max((Math.abs(dx) + 126) / 127, (Math.abs(dy) + 126) / 127);
+            byte[] batch = new byte[steps * 3];
+            int pos = 0;
+            while (dx != 0 || dy != 0) {
+                int stepX = Math.max(-127, Math.min(127, dx));
+                int stepY = Math.max(-127, Math.min(127, dy));
+                batch[pos++] = 1;
+                batch[pos++] = (byte) stepX;
+                batch[pos++] = (byte) stepY;
+                dx -= stepX;
+                dy -= stepY;
+            }
+            output.write(batch, 0, pos);
+        }
         final java.util.concurrent.atomic.AtomicBoolean screenshotRequested =
                 new java.util.concurrent.atomic.AtomicBoolean();
         volatile IncomingFiles files;
@@ -1489,6 +1895,34 @@ public final class RemoteActivity extends Activity {
         private volatile boolean closed;
         private volatile SSLSocket socket;
         private volatile Thread worker;
+        private volatile PresentationFrames latestPresentation = PresentationFrames.EMPTY;
+        private boolean presentationUpdatePending;
+        final java.util.concurrent.atomic.AtomicReference<PendingSlideUpload> pendingSlideUpload =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        static final class PendingSlideUpload {
+            final java.io.File file;
+            final byte[] nameBytes;
+            final int size;
+            final java.util.function.Consumer<Boolean> onComplete;
+
+            PendingSlideUpload(java.io.File file, byte[] nameBytes, int size,
+                    java.util.function.Consumer<Boolean> onComplete) {
+                this.file = file;
+                this.nameBytes = nameBytes;
+                this.size = size;
+                this.onComplete = onComplete;
+            }
+        }
+        // Retry lifecycle commands if rapid input temporarily fills the writer queue.
+        private final Runnable syncPresentationWatch = new Runnable() {
+            @Override public void run() {
+                main.removeCallbacks(this);
+                if (session != Session.this || !ready) return;
+                int action = presentationListener.get() != null ? 9 : 10;
+                if (!sendPresentationAction(action, 0)) main.postDelayed(this, 50);
+            }
+        };
 
         Session(android.content.Context context, String host, String transport) {
             this.context = context;
@@ -1503,6 +1937,31 @@ public final class RemoteActivity extends Activity {
             SSLSocket connection = socket;
             if (connection != null) {
                 try { connection.close(); } catch (IOException ignored) {}
+            }
+        }
+
+        // The reader is the sole producer. Coalesce UI work so a busy main thread
+        // cannot accumulate a queue of decoded slide bitmaps.
+        private synchronized void updatePresentation(PresentationFrames frames) {
+            if (closed || latestPresentation == frames) return;
+            latestPresentation = frames;
+            if (presentationUpdatePending) return;
+            presentationUpdatePending = true;
+            main.post(() -> {
+                synchronized (this) { presentationUpdatePending = false; }
+                PresentationListener listener = presentationListener.get();
+                if (session == this && listener != null) latestPresentation.deliver(listener);
+            });
+        }
+
+        private synchronized void endPresentation() {
+            ready = false;
+            closed = true;
+            latestPresentation = PresentationFrames.EMPTY;
+            main.removeCallbacks(syncPresentationWatch);
+            PresentationListener listener = presentationListener.get();
+            if (listener != null) {
+                listener.onConnectionChanged(false);
             }
         }
 
@@ -1552,6 +2011,7 @@ public final class RemoteActivity extends Activity {
                     connection.connect(new InetSocketAddress(host, 47832), 5000);
                     connection.setSoTimeout(60000);
                     connection.setTcpNoDelay(true);
+                    connection.setKeepAlive(true);
                     connection.startHandshake();
                     byte[] digest = MessageDigest.getInstance("SHA-256")
                             .digest(connection.getSession().getPeerCertificates()[0].getEncoded());
@@ -1588,9 +2048,14 @@ public final class RemoteActivity extends Activity {
                         result = "Eşleştirme tamamlanmadı.";
                         return;
                     }
-                    ready = true;
                     main.post(() -> {
                         if (session == this) {
+                            ready = true;
+                            PresentationListener listener = presentationListener.get();
+                            if (listener != null) {
+                                listener.onConnectionChanged(true);
+                                syncPresentationWatch.run();
+                            }
                             RemoteActivity activity = widgetHost.get();
                             if (activity != null) {
                                 activity.status.setText("Bağlı · " + transport);
@@ -1608,6 +2073,14 @@ public final class RemoteActivity extends Activity {
                             var input = new java.io.DataInputStream(connection.getInputStream());
                             int response;
                             while ((response = input.read()) != -1) {
+                                if (response == PRESENTATION_ACTION) {
+                                    updatePresentation(latestPresentation.readState(input));
+                                    continue;
+                                }
+                                if (response == PRESENTATION_GOTO) {
+                                    updatePresentation(latestPresentation.readPreview(input));
+                                    continue;
+                                }
                                 if (response == CAPTURE_SCREEN_COMMAND) {
                                     receiveScreenshot(input);
                                     continue;
@@ -1622,7 +2095,10 @@ public final class RemoteActivity extends Activity {
                                         RemoteActivity activity = widgetHost.get();
                                         if (transferResult != null) {
                                             files = null;
-                                            if (activity != null) activity.finishFileTransfer(transferResult);
+                                            if (activity != null) {
+                                                activity.finishFileTransfer(transferResult);
+                                                android.widget.Toast.makeText(activity, transferResult, android.widget.Toast.LENGTH_LONG).show();
+                                            }
                                         } else if (activity != null) {
                                             activity.updateFileProgress(transfer);
                                         }
@@ -1663,7 +2139,51 @@ public final class RemoteActivity extends Activity {
                         }
                     }, "nexora-disconnect");
                     reader.start();
-                    while (!closed) output.write(commands.take());
+                    while (!closed) {
+                        byte[] packet = commands.take();
+                        if (packet == MOVE_SENTINEL) {
+                            flushCoalescedMove(output);
+                            continue;
+                        }
+                        if (packet == PRESENTATION_UPLOAD_SENTINEL) {
+                            PendingSlideUpload upload = pendingSlideUpload.getAndSet(null);
+                            if (upload != null) {
+                                boolean ok = false;
+                                try (var stream = new java.io.FileInputStream(upload.file)) {
+                                    long actualSize = upload.file.length();
+                                    if (actualSize != upload.size) throw new IOException("Sunum dosyası değişti.");
+                                    byte[] header = new byte[3 + 2 + upload.nameBytes.length + 4];
+                                    header[0] = PRESENTATION_UPLOAD_FILE;
+                                    header[1] = 1;
+                                    header[2] = 0;
+                                    header[3] = (byte) (upload.nameBytes.length >>> 8);
+                                    header[4] = (byte) upload.nameBytes.length;
+                                    System.arraycopy(upload.nameBytes, 0, header, 5, upload.nameBytes.length);
+                                    int sizePos = 5 + upload.nameBytes.length;
+                                    header[sizePos] = (byte) (upload.size >>> 24);
+                                    header[sizePos + 1] = (byte) (upload.size >>> 16);
+                                    header[sizePos + 2] = (byte) (upload.size >>> 8);
+                                    header[sizePos + 3] = (byte) upload.size;
+                                    output.write(header);
+                                    byte[] chunk = new byte[65536];
+                                    int remaining = upload.size;
+                                    while (remaining > 0) {
+                                        int count = stream.read(chunk, 0, Math.min(chunk.length, remaining));
+                                        if (count <= 0) throw new IOException("Sunum dosyası okunamadı.");
+                                        output.write(chunk, 0, count);
+                                        remaining -= count;
+                                    }
+                                    output.flush();
+                                    ok = true;
+                                } finally {
+                                    boolean finished = ok;
+                                    if (upload.onComplete != null) main.post(() -> upload.onComplete.accept(finished));
+                                }
+                            }
+                            continue;
+                        }
+                        output.write(packet);
+                    }
                 }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -1672,6 +2192,10 @@ public final class RemoteActivity extends Activity {
                         ? "USB bağlantısı kurulamadı. Windows’ta USB’yi hazırla ve Dinlemeyi başlat’a basın."
                         : "Bağlantı hatası · " + error.getMessage();
             } finally {
+                PendingSlideUpload cancelledUpload = pendingSlideUpload.getAndSet(null);
+                if (cancelledUpload != null && cancelledUpload.onComplete != null) {
+                    main.post(() -> cancelledUpload.onComplete.accept(false));
+                }
                 String message = result;
                 main.post(() -> {
                     if (session != this) return;
@@ -1680,6 +2204,7 @@ public final class RemoteActivity extends Activity {
                         activity.end(this, message);
                     } else {
                         session = null;
+                        endPresentation();
                         context.stopService(new android.content.Intent(context, ConnectionService.class));
                         RemoteWidgetProvider.refresh(context);
                     }

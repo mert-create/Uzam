@@ -13,7 +13,9 @@
         </intent>
     </queries>
     <application android:label="Uzam" android:icon="@drawable/mert_logo" android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".RemoteActivity" android:launchMode="singleTop" android:exported="true" android:screenOrientation="sensorLandscape">
+        <activity android:name=".RemoteActivity" android:launchMode="singleTop" android:exported="true"
+            android:screenOrientation="fullSensor"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -24,7 +26,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
-        <activity android:name=".SettingsActivity" android:exported="false" android:screenOrientation="sensorLandscape" />
+        <activity android:name=".SettingsActivity" android:exported="false"
+            android:screenOrientation="fullSensor"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
+        <activity android:name=".PresentationActivity" android:exported="false"
+            android:screenOrientation="fullSensor"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize" />
         <activity
             android:name=".JarvisLaunchActivity"
             android:label="Uzam Jarvis"
@@ -34,6 +42,7 @@
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

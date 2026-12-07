@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO;
 using System.Diagnostics;
 using System.Net;
@@ -7,6 +8,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Channels;
 using System.Windows;
@@ -23,12 +25,16 @@ internal static class Program
 internal sealed partial class HostWindow : Window
 {
     private const int Port = 47832;
-    private const byte ShortcutProtocol = 23;
+    private const byte ShortcutProtocol = 25;
     private const byte CaptureScreenCommand = 41;
     private const byte EnterCommand = 42;
     private const int MaxScreenshotBytes = 16 * 1024 * 1024;
     private const byte SwitchWindowCommand = 45;
     private const byte TaskViewCommand = 48;
+    private const byte PresentationActionCommand = 49;
+    private const byte PresentationGotoSlideCommand = 50;
+    private const byte PresentationUploadFileCommand = 51;
+    private const int MaxPresentationFileBytes = 150 * 1024 * 1024;
     private static readonly HashSet<string> BrowserProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi",
@@ -42,10 +48,11 @@ internal sealed partial class HostWindow : Window
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 16, 0, 12) };
     private readonly CancellationTokenSource windowLifetime = new();
     private CancellationTokenSource? session;
+    private PresentationSession? activePresentation;
 
     public HostWindow()
     {
-        Title = "Uzam";
+        Title = IsRunningElevated() ? "Uzam (Yönetici)" : "Uzam";
         Icon = System.Windows.Media.Imaging.BitmapFrame.Create(new Uri("pack://application:,,,/mert.ico"));
         Width = 480;
         Height = 280;
@@ -58,7 +65,53 @@ internal sealed partial class HostWindow : Window
         var usbStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 0) };
         panel.Children.Add(usb);
         panel.Children.Add(usbStatus);
-        Height = 340;
+        var slideRow = new Grid { Margin = new(0, 12, 0, 0) };
+        slideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        slideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var pickSlide = new Button { Content = "Sunum dosyası seç", Padding = new(12, 6, 12, 6) };
+        var clearSlide = new Button { Content = "Temizle", Padding = new(10, 6, 10, 6), Margin = new(8, 0, 0, 0) };
+        Grid.SetColumn(pickSlide, 0);
+        Grid.SetColumn(clearSlide, 1);
+        slideRow.Children.Add(pickSlide);
+        slideRow.Children.Add(clearSlide);
+        var slideStatus = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new(0, 6, 0, 0) };
+        void RefreshSlideStatus()
+        {
+            string savedName = PowerPointController.GetSavedPresentationName();
+            slideStatus.Text = string.IsNullOrEmpty(savedName)
+                ? "Hazır sunum seçilmedi."
+                : $"Hazır sunum: {savedName}";
+            clearSlide.IsEnabled = !string.IsNullOrEmpty(savedName);
+        }
+        RefreshSlideStatus();
+        pickSlide.Click += (_, _) =>
+        {
+            var picker = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Sunum dosyası seç",
+                Filter = "Sunum dosyaları (*.pptx;*.ppt;*.ppsx;*.pps;*.pptm;*.potx;*.odp;*.pdf)|*.pptx;*.ppt;*.ppsx;*.pps;*.pptm;*.potx;*.odp;*.pdf|Tüm dosyalar (*.*)|*.*"
+            };
+            if (picker.ShowDialog(this) == true)
+            {
+                if (PowerPointController.IsAllowedPresentationExtension(picker.FileName))
+                    PowerPointController.SetSavedPresentationPath(picker.FileName);
+                else
+                    MessageBox.Show(this, "Desteklenen sunum formatı seçin (.pptx, .ppt, .ppsx, .odp, .pdf).",
+                        "Sunum dosyası", MessageBoxButton.OK, MessageBoxImage.Information);
+                RefreshSlideStatus();
+                activePresentation?.EnqueueRefresh();
+            }
+        };
+        clearSlide.Click += (_, _) =>
+        {
+            PowerPointController.SetSavedPresentationPath(null);
+            RefreshSlideStatus();
+            activePresentation?.EnqueueRefresh();
+        };
+        panel.Children.Add(slideRow);
+        panel.Children.Add(slideStatus);
+        Height = 435;
+        MinHeight = 415;
         usb.Click += async (_, _) =>
         {
             usb.IsEnabled = false;
@@ -183,9 +236,24 @@ internal sealed partial class HostWindow : Window
         finally { listener.Stop(); }
     }
 
+    private void SetStatus(string text)
+    {
+        if (Dispatcher.CheckAccess()) status.Text = text;
+        else Dispatcher.BeginInvoke(() => status.Text = text);
+    }
+
     private async Task Control(TcpClient client, CancellationToken cancellation)
     {
         client.NoDelay = true;
+        try
+        {
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 10);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch (SocketException) { }
+
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=Uzam", key, HashAlgorithmName.SHA256);
         using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
@@ -215,208 +283,308 @@ internal sealed partial class HostWindow : Window
         await tls.WriteAsync(new byte[] { approved ? (byte)1 : (byte)0 }, pairing.Token);
         if (!approved) return;
 
-        status.Text = $"Telefon bağlı · {client.Client.RemoteEndPoint}";
+        string endpointText = $"Telefon bağlı · {client.Client.RemoteEndPoint}";
+        SetStatus(endpointText);
         bool dragging = false;
+        bool uipiWarned = false;
         using var writeLock = new SemaphoreSlim(1, 1);
         using var transferLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var presentation = new PresentationSession(tls, writeLock, client, transferLifetime.Token,
+            PressShortcut, TypeText, CloseAllAppsAndShutdown);
+        activePresentation = presentation;
         CancellationTokenSource? fileCancellation = null;
         Task fileTransfer = Task.CompletedTask;
         CancellationTokenSource? voiceCancellation = null;
         Task voiceRequest = Task.CompletedTask;
+        Task screenshotTask = Task.CompletedTask;
+        Task linkTask = Task.CompletedTask;
         using var brightnessLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         var brightness = Channel.CreateBounded<(int Delta, int? Level)>(16);
         var brightnessWorker = RunBrightnessQueue(brightness.Reader, brightnessLifetime.Token);
+        var reader = new BufferedTlsReader(tls);
         try
         {
-            while (true)
+            // Run the entire input/packet loop off the WPF UI thread so mouse movement
+            // never waits on WPF Dispatcher scheduling or slow background commands.
+            await Task.Run(async () =>
             {
-                await tls.ReadExactlyAsync(buffer, cancellation);
-                cancellation.ThrowIfCancellationRequested();
-                switch (buffer[0])
+                while (true)
                 {
-                    case 1:
-                        mouse_event(1, (sbyte)buffer[1], (sbyte)buffer[2], 0, UIntPtr.Zero);
-                        break;
-                    case 2:
-                        Click(2, 4);
-                        break;
-                    case 3:
-                        Click(8, 16);
-                        break;
-                    case 4:
-                        mouse_event(0x0800, 0, 0, unchecked((uint)((sbyte)buffer[1] * 120)), UIntPtr.Zero);
-                        break;
-                    case 5:
-                        PressControlTab((sbyte)buffer[1] < 0 ? (byte)0x10 : (byte)0);
-                        break;
-                    case 6:
-                        PressControlTab(0x12); // Ctrl+Alt+Tab keeps the app switcher open.
-                        break;
-                    case 7:
-                        PressShortcut(0x5B, 0, 0x44);
-                        break;
-                    case 8:
-                        OpenTarget("https://web.whatsapp.com/");
-                        break;
-                    case 9:
-                        OpenTarget("shell:Downloads");
-                        break;
-                    case 10:
-                        OpenTarget("https://www.youtube.com/");
-                        break;
-                    case 11:
-                        PressShortcut(0, 0, 0xAD);
-                        break;
-                    case 12:
-                        PressShortcut(0, 0, 0xB3);
-                        break;
-                    case 13:
-                        if (!LockWorkStation()) status.Text = "Windows oturumu kilitlenemedi.";
-                        break;
-                    case 14:
-                    case 18:
-                    case 22:
-                        int length = (buffer[1] << 8) | buffer[2];
-                        if (length is 0 or > 2048) return;
-                        string value = await ReadTextPayload(tls, length, cancellation);
-                        if (buffer[0] == 14) OpenWebShortcut(value);
-                        else TypeText(value, submit: buffer[0] == 22);
-                        break;
-                    case 15:
-                        CloseForegroundTabOrWindow();
-                        break;
-                    case 23:
-                        PressShortcut(0x12, 0, 0x73);
-                        break;
-                    case 24:
-                        PressShortcut(0x12, 0, 0x25);
-                        break;
-                    case 25:
-                        PressShortcut(0, 0, 0x46);
-                        break;
-                    case 26:
-                        PressShortcut(0x5B, 0x10, 0x53);
-                        break;
-                    case 27:
-                        PressShortcut(0, 0, 0xAE);
-                        break;
-                    case 28:
-                        PressShortcut(0, 0, 0xAF);
-                        break;
-                    case 29 or 30:
-                        brightness.Writer.TryWrite((buffer[0] == 30 ? 10 : -10, null));
-                        break;
-                    case 33:
-                        PressShortcut(0x12, 0, 0x27);
-                        break;
-                    case 34:
-                        PressShortcut(0x5B, 0x11, 0x56);
-                        break;
-                    case 36:
-                        MaximizeForegroundWindow();
-                        break;
-                    case 37:
-                        PressShortcut(0, 0, 0x74);
-                        break;
-                    case 38:
-                        PressShortcut(0x11, 0x10, 0x54);
-                        break;
-                    case 35:
-                        bool volumeUp = (sbyte)buffer[1] > 0;
-                        if (IsWindowSwitcherActive())
-                            PressShortcut(0, 0, volumeUp ? (byte)0x27 : (byte)0x25);
-                        else
-                            PressControlTab(volumeUp ? (byte)0x10 : (byte)0);
-                        break;
-                    case 32:
-                        PressShortcut(0x11, 0, 0x54);
-                        break;
-                    case CaptureScreenCommand:
-                        await SendScreenshot(tls, writeLock, cancellation);
-                        break;
-                    case EnterCommand:
-                        PressShortcut(0, 0, 0x0D);
-                        break;
-                    case SwitchWindowCommand:
-                        bool forward = (sbyte)buffer[1] > 0;
-                        if (IsWindowSwitcherActive())
-                            PressShortcut(0, 0, forward ? (byte)0x27 : (byte)0x25);
-                        else
-                            PressShortcut(0x12, forward ? (byte)0 : (byte)0x10, 0x1B);
-                        break;
-                    case TaskViewCommand:
-                        PressShortcut(0x5B, 0, 0x09);
-                        break;
-                    case VoiceRequest:
-                        int voiceSize = (buffer[1] << 8) | buffer[2];
-                        if (voiceSize is < 1 or > 2048) return;
-                        string transcript = await ReadTextPayload(tls, voiceSize, cancellation);
-                        voiceCancellation?.Cancel();
-                        try { await voiceRequest; } catch (OperationCanceledException) { }
-                        voiceCancellation?.Dispose();
-                        voiceCancellation = CancellationTokenSource.CreateLinkedTokenSource(transferLifetime.Token);
-                        voiceRequest = HandleVoice(transcript, tls, writeLock, brightness.Writer,
-                            voiceCancellation.Token, transferLifetime.Token);
-                        break;
-                    case VoiceCancel:
-                        voiceCancellation?.Cancel();
-                        status.Text = "Sesli komut telefondan durduruldu.";
-                        break;
-                    case FileTransfer.Start:
-                        if (!fileTransfer.IsCompleted) break;
-                        await fileTransfer;
-                        fileCancellation?.Dispose();
-                        fileCancellation = CancellationTokenSource.CreateLinkedTokenSource(transferLifetime.Token);
-                        fileTransfer = FileTransfer.SendSelected(tls, writeLock, client, fileCancellation.Token,
-                            transferLifetime.Token, GetForegroundWindow());
-                        break;
-                    case FileTransfer.Cancel:
-                        fileCancellation?.Cancel();
-                        break;
-                    case 40:
-                        await writeLock.WaitAsync(cancellation);
-                        try { await SendBrowserLink(tls, cancellation); }
-                        finally { writeLock.Release(); }
-                        break;
-                    case 39 when buffer[1] <= 100:
-                        brightness.Writer.TryWrite((0, buffer[1]));
-                        break;
-                    case 31:
-                        PressShortcut(0, 0, 0x1B);
-                        break;
-                    case 16:
-                        await RequestShutdown(cancellation);
-                        break;
-                    case 17 when buffer[1] < KeyboardShortcuts.Length:
-                        var (modifier, virtualKey) = KeyboardShortcuts[buffer[1]];
-                        PressShortcut(modifier, 0, virtualKey);
-                        break;
-                    case 19 when !dragging:
-                        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
-                        dragging = true;
-                        break;
-                    case 20 when dragging:
-                        mouse_event(4, 0, 0, 0, UIntPtr.Zero);
-                        dragging = false;
-                        break;
-                    case 19 or 20:
-                        break;
-                    case 21:
-                        Click(2, 4);
-                        Click(2, 4);
-                        break;
-                    default:
-                        return;
+                    await reader.ReadExactlyAsync(buffer, 3, cancellation).ConfigureAwait(false);
+                    cancellation.ThrowIfCancellationRequested();
+                    switch (buffer[0])
+                    {
+                        case 1:
+                        {
+                            int dx = (sbyte)buffer[1];
+                            int dy = (sbyte)buffer[2];
+                            // Coalesce any additional mouse moves already sitting in the read buffer.
+                            while (reader.Available >= 3 && reader.PeekByte() == 1)
+                            {
+                                reader.ReadBuffered3(buffer);
+                                dx += (sbyte)buffer[1];
+                                dy += (sbyte)buffer[2];
+                            }
+                            if (dx != 0 || dy != 0)
+                            {
+                                if (MoveMouse(dx, dy))
+                                {
+                                    if (uipiWarned)
+                                    {
+                                        uipiWarned = false;
+                                        SetStatus(endpointText);
+                                    }
+                                }
+                                else if (!uipiWarned)
+                                {
+                                    uipiWarned = true;
+                                    SetStatus("Yönetici penceresi önde: Windows imleç kontrolünü engelliyor.");
+                                }
+                            }
+                            break;
+                        }
+                        case 2:
+                            if (dragging)
+                            {
+                                mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                                dragging = false;
+                            }
+                            Click(2, 4);
+                            break;
+                        case 3:
+                            Click(8, 16);
+                            break;
+                        case 4:
+                            mouse_event(0x0800, 0, 0, unchecked((uint)((sbyte)buffer[1] * 120)), UIntPtr.Zero);
+                            break;
+                        case 5:
+                            PressControlTab((sbyte)buffer[1] < 0 ? (byte)0x10 : (byte)0);
+                            break;
+                        case 6:
+                            PressControlTab(0x12); // Ctrl+Alt+Tab keeps the app switcher open.
+                            break;
+                        case 7:
+                            PressShortcut(0x5B, 0, 0x44);
+                            break;
+                        case 8:
+                            OpenTarget("https://web.whatsapp.com/");
+                            break;
+                        case 9:
+                            OpenTarget("shell:Downloads");
+                            break;
+                        case 10:
+                            OpenTarget("https://www.youtube.com/");
+                            break;
+                        case 11:
+                            PressShortcut(0, 0, 0xAD);
+                            break;
+                        case 12:
+                            PressShortcut(0, 0, 0xB3);
+                            break;
+                        case 13:
+                            if (!LockWorkStation()) SetStatus("Windows oturumu kilitlenemedi.");
+                            break;
+                        case 14:
+                        case 18:
+                        case 22:
+                            int length = (buffer[1] << 8) | buffer[2];
+                            if (length is 0 or > 2048) return;
+                            string value = await ReadTextPayload(reader, length, cancellation).ConfigureAwait(false);
+                            if (buffer[0] == 14) OpenWebShortcut(value);
+                            else TypeText(value, submit: buffer[0] == 22);
+                            break;
+                        case 15:
+                            if (dragging)
+                            {
+                                mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                                dragging = false;
+                            }
+                            CloseForegroundTabOrWindow();
+                            break;
+                        case 23:
+                            if (dragging)
+                            {
+                                mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                                dragging = false;
+                            }
+                            PressShortcut(0x12, 0, 0x73);
+                            break;
+                        case 24:
+                            HandleBackForward(forward: false, youtubeSeek: buffer[1] == 1);
+                            break;
+                        case 25:
+                            PressShortcut(0, 0, 0x46);
+                            break;
+                        case 26:
+                            PressShortcut(0x5B, 0x10, 0x53);
+                            break;
+                        case 27:
+                            PressShortcut(0, 0, 0xAE);
+                            break;
+                        case 28:
+                            PressShortcut(0, 0, 0xAF);
+                            break;
+                        case 29 or 30:
+                            brightness.Writer.TryWrite((buffer[0] == 30 ? 10 : -10, null));
+                            break;
+                        case 33:
+                            HandleBackForward(forward: true, youtubeSeek: buffer[1] == 1);
+                            break;
+                        case 34:
+                            PressShortcut(0x5B, 0x11, 0x56);
+                            break;
+                        case 36:
+                            MaximizeForegroundWindow();
+                            break;
+                        case 37:
+                            PressShortcut(0, 0, 0x74);
+                            break;
+                        case 38:
+                            PressShortcut(0x11, 0x10, 0x54);
+                            break;
+                        case 35:
+                            bool volumeUp = (sbyte)buffer[1] > 0;
+                            if (IsWindowSwitcherActive())
+                                PressShortcut(0, 0, volumeUp ? (byte)0x27 : (byte)0x25);
+                            else
+                                PressControlTab(volumeUp ? (byte)0x10 : (byte)0);
+                            break;
+                        case 32:
+                            PressShortcut(0x11, 0, 0x54);
+                            break;
+                        case CaptureScreenCommand:
+                            if (screenshotTask.IsCompleted)
+                            {
+                                screenshotTask = Task.Run(async () =>
+                                {
+                                    try { await SendScreenshot(tls, writeLock, transferLifetime.Token).ConfigureAwait(false); }
+                                    catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException)
+                                    { client.Close(); }
+                                    catch (OperationCanceledException) { }
+                                });
+                            }
+                            break;
+                        case EnterCommand:
+                            PressShortcut(0, 0, 0x0D);
+                            break;
+                        case SwitchWindowCommand:
+                            bool forward = (sbyte)buffer[1] > 0;
+                            if (IsWindowSwitcherActive())
+                                PressShortcut(0, 0, forward ? (byte)0x27 : (byte)0x25);
+                            else
+                                PressShortcut(0x12, forward ? (byte)0 : (byte)0x10, 0x1B);
+                            break;
+                        case TaskViewCommand:
+                            PressShortcut(0x5B, 0, 0x09);
+                            break;
+                        case PresentationActionCommand:
+                            presentation.EnqueueAction(buffer[1], buffer[2]);
+                            break;
+                        case PresentationGotoSlideCommand:
+                            int slideNumber = (buffer[1] << 8) | buffer[2];
+                            if (slideNumber >= 1) presentation.EnqueueGotoSlide(slideNumber);
+                            break;
+                        case PresentationUploadFileCommand:
+                            if (buffer[1] != 1) return;
+                            string? uploadedPath = await ReceivePresentationFile(reader, cancellation).ConfigureAwait(false);
+                            if (uploadedPath is null) return;
+                            SetStatus($"Sunum dosyası açılıyor · {Path.GetFileName(uploadedPath)}");
+                            presentation.EnqueueOpenUploadedFile(uploadedPath);
+                            break;
+                        case VoiceRequest:
+                            int voiceSize = (buffer[1] << 8) | buffer[2];
+                            if (voiceSize is < 1 or > 2048) return;
+                            string transcript = await ReadTextPayload(reader, voiceSize, cancellation).ConfigureAwait(false);
+                            voiceCancellation?.Cancel();
+                            var previousVoice = voiceRequest;
+                            var nextVoiceCts = CancellationTokenSource.CreateLinkedTokenSource(transferLifetime.Token);
+                            voiceCancellation = nextVoiceCts;
+                            voiceRequest = Task.Run(async () =>
+                            {
+                                try { await previousVoice.ConfigureAwait(false); } catch (Exception) { }
+                                await HandleVoice(transcript, tls, writeLock, brightness.Writer,
+                                    nextVoiceCts.Token, transferLifetime.Token).ConfigureAwait(false);
+                            });
+                            break;
+                        case VoiceCancel:
+                            voiceCancellation?.Cancel();
+                            SetStatus("Sesli komut telefondan durduruldu.");
+                            break;
+                        case FileTransfer.Start:
+                            if (!fileTransfer.IsCompleted) break;
+                            fileCancellation?.Dispose();
+                            fileCancellation = CancellationTokenSource.CreateLinkedTokenSource(transferLifetime.Token);
+                            var transferFg = GetForegroundWindow();
+                            var transferCts = fileCancellation;
+                            fileTransfer = Task.Run(() => FileTransfer.SendSelected(tls, writeLock, client,
+                                transferCts.Token, transferLifetime.Token, transferFg));
+                            break;
+                        case FileTransfer.Cancel:
+                            fileCancellation?.Cancel();
+                            break;
+                        case 40:
+                            if (linkTask.IsCompleted)
+                            {
+                                linkTask = Task.Run(async () =>
+                                {
+                                    try
+                                    {
+                                        await writeLock.WaitAsync(transferLifetime.Token).ConfigureAwait(false);
+                                        try { await SendBrowserLink(tls, transferLifetime.Token).ConfigureAwait(false); }
+                                        finally { writeLock.Release(); }
+                                    }
+                                    catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException)
+                                    { client.Close(); }
+                                    catch (OperationCanceledException) { }
+                                });
+                            }
+                            break;
+                        case 39 when buffer[1] <= 100:
+                            brightness.Writer.TryWrite((0, buffer[1]));
+                            break;
+                        case 31:
+                            PressShortcut(0, 0, 0x1B);
+                            break;
+                        case 16:
+                            _ = Task.Run(() => RequestShutdown(transferLifetime.Token));
+                            break;
+                        case 17 when buffer[1] < KeyboardShortcuts.Length:
+                            var (modifier, virtualKey) = KeyboardShortcuts[buffer[1]];
+                            PressShortcut(modifier, 0, virtualKey);
+                            break;
+                        case 19 when !dragging:
+                            mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+                            dragging = true;
+                            break;
+                        case 20 when dragging:
+                            mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                            dragging = false;
+                            break;
+                        case 19 or 20:
+                            break;
+                        case 21:
+                            Click(2, 4);
+                            Click(2, 4);
+                            break;
+                        default:
+                            return;
+                    }
                 }
-            }
+            }, cancellation);
         }
         finally
         {
+            if (activePresentation == presentation) activePresentation = null;
             if (dragging) mouse_event(4, 0, 0, 0, UIntPtr.Zero);
             brightnessLifetime.Cancel();
             transferLifetime.Cancel();
             voiceCancellation?.Cancel();
-            try { await Task.WhenAll(fileTransfer, voiceRequest); }
+            try
+            {
+                await Task.WhenAll(fileTransfer, voiceRequest, screenshotTask, linkTask,
+                    presentation.DisposeAsync().AsTask());
+            }
+            catch (Exception) { }
             finally
             {
                 fileCancellation?.Dispose();
@@ -441,19 +609,140 @@ internal sealed partial class HostWindow : Window
         }
     }
 
+    private sealed class BufferedTlsReader(SslStream stream)
+    {
+        private readonly byte[] buf = new byte[4096];
+        private int offset;
+        private int count;
+
+        public int Available => count - offset;
+        public byte PeekByte() => buf[offset];
+
+        public void ReadBuffered3(byte[] dst)
+        {
+            dst[0] = buf[offset++];
+            dst[1] = buf[offset++];
+            dst[2] = buf[offset++];
+        }
+
+        public ValueTask ReadExactlyAsync(byte[] dst, int length, CancellationToken cancellation)
+        {
+            if (Available >= length)
+            {
+                Buffer.BlockCopy(buf, offset, dst, 0, length);
+                offset += length;
+                return ValueTask.CompletedTask;
+            }
+            return ReadExactlySlowAsync(dst, length, cancellation);
+        }
+
+        private async ValueTask ReadExactlySlowAsync(byte[] dst, int length, CancellationToken cancellation)
+        {
+            int written = 0;
+            while (written < length)
+            {
+                if (Available == 0)
+                {
+                    offset = 0;
+                    count = await stream.ReadAsync(buf, cancellation).ConfigureAwait(false);
+                    if (count == 0) throw new EndOfStreamException();
+                }
+                int take = Math.Min(Available, length - written);
+                Buffer.BlockCopy(buf, offset, dst, written, take);
+                offset += take;
+                written += take;
+            }
+        }
+
+        public async ValueTask<int> ReadSomeAsync(byte[] dst, int maxLength, CancellationToken cancellation)
+        {
+            if (Available > 0)
+            {
+                int take = Math.Min(Available, maxLength);
+                Buffer.BlockCopy(buf, offset, dst, 0, take);
+                offset += take;
+                return take;
+            }
+            int read = await stream.ReadAsync(dst.AsMemory(0, maxLength), cancellation).ConfigureAwait(false);
+            if (read == 0) throw new EndOfStreamException();
+            return read;
+        }
+    }
+
+    private static bool MoveMouse(int dx, int dy)
+    {
+        var input = new NativeInput[]
+        {
+            new()
+            {
+                Type = 0, // INPUT_MOUSE
+                Data = new InputData
+                {
+                    Mouse = new MouseInput { X = dx, Y = dy, Flags = 0x0001 } // MOUSEEVENTF_MOVE
+                }
+            }
+        };
+        return SendInput(1, input, Marshal.SizeOf<NativeInput>()) == 1;
+    }
+
     private static void Click(uint down, uint up)
     {
         mouse_event(down, 0, 0, 0, UIntPtr.Zero);
         mouse_event(up, 0, 0, 0, UIntPtr.Zero);
     }
 
-    private static async Task<string> ReadTextPayload(SslStream tls, int length, CancellationToken cancellation)
+    private static async Task<string> ReadTextPayload(BufferedTlsReader reader, int length, CancellationToken cancellation)
     {
         var payload = new byte[length];
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        await tls.ReadExactlyAsync(payload, timeout.Token);
+        await reader.ReadExactlyAsync(payload, length, timeout.Token).ConfigureAwait(false);
         return Encoding.UTF8.GetString(payload);
+    }
+
+    private static async Task<string?> ReceivePresentationFile(BufferedTlsReader reader, CancellationToken cancellation)
+    {
+        var meta = new byte[2];
+        await reader.ReadExactlyAsync(meta, 2, cancellation).ConfigureAwait(false);
+        int nameLength = BinaryPrimitives.ReadUInt16BigEndian(meta);
+        if (nameLength is 0 or > 255) return null;
+
+        var nameBytes = new byte[nameLength];
+        await reader.ReadExactlyAsync(nameBytes, nameLength, cancellation).ConfigureAwait(false);
+        string fileName = Encoding.UTF8.GetString(nameBytes);
+
+        var sizeBytes = new byte[4];
+        await reader.ReadExactlyAsync(sizeBytes, 4, cancellation).ConfigureAwait(false);
+        int fileSize = BinaryPrimitives.ReadInt32BigEndian(sizeBytes);
+        if (fileSize is <= 0 or > MaxPresentationFileBytes) return null;
+        if (!PowerPointController.IsAllowedPresentationExtension(fileName)) return null;
+
+        string destPath = PowerPointController.PrepareReceivedSlidePath(fileName);
+        string tempPath = destPath + $".{Guid.NewGuid():N}.part";
+        var chunk = new byte[65536];
+        try
+        {
+            await using (var output = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                chunk.Length, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                int remaining = fileSize;
+                while (remaining > 0)
+                {
+                    int toRead = Math.Min(chunk.Length, remaining);
+                    int read = await reader.ReadSomeAsync(chunk, toRead, cancellation).ConfigureAwait(false);
+                    await output.WriteAsync(chunk.AsMemory(0, read), cancellation).ConfigureAwait(false);
+                    remaining -= read;
+                }
+                await output.FlushAsync(cancellation).ConfigureAwait(false);
+            }
+            File.Move(tempPath, destPath, overwrite: true);
+            return destPath;
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { }
+            throw;
+        }
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -504,27 +793,30 @@ internal sealed partial class HostWindow : Window
         {
             try
             {
-                var previous = System.Windows.Clipboard.GetDataObject();
+                var previous = await Dispatcher.InvokeAsync(() => System.Windows.Clipboard.GetDataObject());
                 uint before = GetClipboardSequenceNumber();
                 PressShortcut(0x11, 0, 0x4C);
-                await Task.Delay(100, cancellation);
+                await Task.Delay(100, cancellation).ConfigureAwait(false);
                 if (window == GetForegroundWindow())
                 {
                     PressShortcut(0x11, 0, 0x43);
                     for (int attempt = 0; attempt < 10 && GetClipboardSequenceNumber() == before; attempt++)
-                        await Task.Delay(30);
+                        await Task.Delay(30, cancellation).ConfigureAwait(false);
                     uint copied = GetClipboardSequenceNumber();
                     if (copied != before && window == GetForegroundWindow())
                     {
-                        try { address = System.Windows.Clipboard.GetText().Trim(); }
-                        finally
+                        address = await Dispatcher.InvokeAsync(() =>
                         {
-                            if (GetClipboardSequenceNumber() == copied)
+                            try { return System.Windows.Clipboard.GetText().Trim(); }
+                            finally
                             {
-                                if (previous is null) System.Windows.Clipboard.Clear();
-                                else System.Windows.Clipboard.SetDataObject(previous, true);
+                                if (GetClipboardSequenceNumber() == copied)
+                                {
+                                    if (previous is null) System.Windows.Clipboard.Clear();
+                                    else System.Windows.Clipboard.SetDataObject(previous, true);
+                                }
                             }
-                        }
+                        });
                     }
                     if (window == GetForegroundWindow()) PressShortcut(0, 0, 0x1B);
                 }
@@ -538,8 +830,8 @@ internal sealed partial class HostWindow : Window
 
         byte[] payload = System.Text.Encoding.UTF8.GetBytes(address);
         if (payload.Length > 2048) payload = Array.Empty<byte>();
-        await tls.WriteAsync(new byte[] { 40, (byte)(payload.Length >> 8), (byte)payload.Length }, cancellation);
-        await tls.WriteAsync(payload, cancellation);
+        await tls.WriteAsync(new byte[] { 40, (byte)(payload.Length >> 8), (byte)payload.Length }, cancellation).ConfigureAwait(false);
+        await tls.WriteAsync(payload, cancellation).ConfigureAwait(false);
     }
 
     private void OpenWebShortcut(string address)
@@ -568,7 +860,7 @@ internal sealed partial class HostWindow : Window
         }
 
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>()) != inputs.Length)
-            status.Text = "Metin odaktaki uygulamaya gönderilemedi.";
+            SetStatus("Metin odaktaki uygulamaya gönderilemedi.");
     }
 
     private static NativeInput UnicodeInput(char character, uint flags) => new()
@@ -667,17 +959,39 @@ internal sealed partial class HostWindow : Window
                     catch (InvalidOperationException) { }
                     catch (System.ComponentModel.Win32Exception) { }
                     cancellation.ThrowIfCancellationRequested();
-                    status.Text = "Ekran parlaklığı işlemi zamanında tamamlanmadı.";
+                    SetStatus("Ekran parlaklığı işlemi zamanında tamamlanmadı.");
                     return;
                 }
                 if (process.ExitCode == 0) return;
             }
         }
         catch (System.ComponentModel.Win32Exception) { }
-        status.Text = "Windows bu ekranın parlaklığını değiştiremedi.";
+        SetStatus("Windows bu ekranın parlaklığını değiştiremedi.");
     }
 
-    private async Task<bool> RequestShutdown(CancellationToken cancellation, bool restart = false)
+    private async Task CloseAllAppsAndShutdown(CancellationToken cancellation)
+    {
+        SetStatus("Uygulamalar kapatılıyor ve bilgisayar kapanıyor…");
+        int selfPid = Environment.ProcessId;
+        await Task.Run(() =>
+        {
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.Id == selfPid || proc.MainWindowHandle == IntPtr.Zero) continue;
+                    if (proc.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase)) continue;
+                    proc.CloseMainWindow();
+                }
+                catch (Exception) { }
+                finally { proc.Dispose(); }
+            }
+        }, cancellation).ConfigureAwait(false);
+        try { await Task.Delay(900, cancellation).ConfigureAwait(false); } catch (OperationCanceledException) { }
+        await RequestShutdown(cancellation, restart: false, force: true).ConfigureAwait(false);
+    }
+
+    private async Task<bool> RequestShutdown(CancellationToken cancellation, bool restart = false, bool force = false)
     {
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "shutdown.exe"))
         {
@@ -685,6 +999,7 @@ internal sealed partial class HostWindow : Window
             CreateNoWindow = true
         };
         start.ArgumentList.Add(restart ? "/r" : "/s");
+        if (force) start.ArgumentList.Add("/f");
         start.ArgumentList.Add("/t");
         start.ArgumentList.Add("0");
         try
@@ -692,16 +1007,16 @@ internal sealed partial class HostWindow : Window
             using var process = Process.Start(start);
             if (process is not null)
             {
-                await process.WaitForExitAsync(cancellation);
+                await process.WaitForExitAsync(cancellation).ConfigureAwait(false);
                 if (process.ExitCode == 0) return true;
             }
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            status.Text = "Windows kapatma komutunu başlatamadı.";
+            SetStatus("Windows kapatma komutunu başlatamadı.");
             return false;
         }
-        status.Text = "Windows kapatma komutunu kabul etmedi.";
+        SetStatus("Windows kapatma komutunu kabul etmedi.");
         return false;
     }
 
@@ -717,7 +1032,7 @@ internal sealed partial class HostWindow : Window
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            status.Text = "Kısayol Windows’ta açılamadı.";
+            SetStatus("Kısayol Windows’ta açılamadı.");
             return false;
         }
     }
@@ -743,23 +1058,57 @@ internal sealed partial class HostWindow : Window
     {
         var window = GetForegroundWindow();
         if (window == IntPtr.Zero || window == GetShellWindow()) return;
+        var root = GetAncestor(window, 2); // GA_ROOT
+        if (root != IntPtr.Zero) window = root;
+        if (window == GetShellWindow()) return;
+
+        // Never close Uzam Host itself or Windows shell/taskbar windows.
+        GetWindowThreadProcessId(window, out uint pid);
+        if (pid == Environment.ProcessId) return;
+        var cls = new StringBuilder(64);
+        GetClassName(window, cls, cls.Capacity);
+        if (cls.ToString() is "Shell_TrayWnd" or "Progman" or "WorkerW") return;
 
         var processName = GetWindowProcessName(window);
-        if (window != GetForegroundWindow()) return;
+        var currentFg = GetForegroundWindow();
+        var currentRoot = currentFg == IntPtr.Zero ? IntPtr.Zero : GetAncestor(currentFg, 2);
+        if (window != currentFg && window != currentRoot) return;
         if (processName is not null && BrowserProcesses.Contains(processName))
         {
             PressShortcut(0x11, 0, 0x57);
         }
         else if (!PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero))
         {
-            status.Text = "Öndeki pencereye kapatma isteği gönderilemedi.";
+            SetStatus("Öndeki pencereye kapatma isteği gönderilemedi.");
         }
+    }
+
+    private static bool IsRunningElevated()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch (Exception) { return false; }
     }
 
     private static string? GetWindowProcessName(IntPtr window)
     {
         GetWindowThreadProcessId(window, out uint processId);
         if (processId == 0) return null;
+        IntPtr handle = OpenProcess(0x1000, false, processId); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (handle != IntPtr.Zero)
+        {
+            try
+            {
+                var path = new StringBuilder(512);
+                int length = path.Capacity;
+                if (QueryFullProcessImageName(handle, 0, path, ref length) && length > 0)
+                    return Path.GetFileNameWithoutExtension(path.ToString(0, length));
+            }
+            finally { CloseHandle(handle); }
+        }
         try
         {
             using var process = Process.GetProcessById((int)processId);
@@ -767,7 +1116,22 @@ internal sealed partial class HostWindow : Window
         }
         catch (ArgumentException) { return null; }
         catch (InvalidOperationException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
     }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder exeName, ref int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -792,18 +1156,80 @@ internal sealed partial class HostWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, System.Text.StringBuilder className, int capacity);
 
+    private static void HandleBackForward(bool forward, bool youtubeSeek)
+    {
+        byte arrowKey = forward ? (byte)0x27 : (byte)0x25;
+        if (youtubeSeek && IsYouTubeForeground())
+        {
+            PressShortcut(0, 0, arrowKey);
+        }
+        else
+        {
+            PressShortcut(0x12, 0, arrowKey);
+        }
+    }
+
+    private static bool IsYouTubeForeground()
+    {
+        var window = GetForegroundWindow();
+        if (window == IntPtr.Zero) return false;
+        var processName = GetWindowProcessName(window);
+        if (processName is null || !BrowserProcesses.Contains(processName)) return false;
+        var titleBuf = new StringBuilder(512);
+        int len = GetWindowText(window, titleBuf, titleBuf.Capacity);
+        if (len <= 0) return false;
+        string title = titleBuf.ToString(0, len);
+        return title.Equals("YouTube", StringComparison.OrdinalIgnoreCase)
+            || title.StartsWith("YouTube -", StringComparison.OrdinalIgnoreCase)
+            || title.StartsWith("YouTube —", StringComparison.OrdinalIgnoreCase)
+            || title.Contains(" - YouTube", StringComparison.OrdinalIgnoreCase)
+            || title.Contains(" — YouTube", StringComparison.OrdinalIgnoreCase)
+            || title.Contains(") YouTube", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder title, int maxCount);
+
     private static void PressControlTab(byte modifier) => PressShortcut(0x11, modifier, 0x09);
 
     private static void PressShortcut(byte primaryModifier, byte modifier, byte key)
     {
-        const uint KeyUp = 2;
-        if (primaryModifier != 0) keybd_event(primaryModifier, 0, 0, UIntPtr.Zero);
-        if (modifier != 0) keybd_event(modifier, 0, 0, UIntPtr.Zero);
-        keybd_event(key, 0, 0, UIntPtr.Zero);
-        keybd_event(key, 0, KeyUp, UIntPtr.Zero);
-        if (modifier != 0) keybd_event(modifier, 0, KeyUp, UIntPtr.Zero);
-        if (primaryModifier != 0) keybd_event(primaryModifier, 0, KeyUp, UIntPtr.Zero);
+        int count = 2 + (primaryModifier != 0 ? 2 : 0) + (modifier != 0 ? 2 : 0);
+        var inputs = new NativeInput[count];
+        int i = 0;
+        if (primaryModifier != 0) inputs[i++] = KeyInput(primaryModifier, keyUp: false);
+        if (modifier != 0) inputs[i++] = KeyInput(modifier, keyUp: false);
+        inputs[i++] = KeyInput(key, keyUp: false);
+        inputs[i++] = KeyInput(key, keyUp: true);
+        if (modifier != 0) inputs[i++] = KeyInput(modifier, keyUp: true);
+        if (primaryModifier != 0) inputs[i++] = KeyInput(primaryModifier, keyUp: true);
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
     }
+
+    private static NativeInput KeyInput(byte virtualKey, bool keyUp)
+    {
+        const uint ExtendedKey = 0x0001, KeyUp = 0x0002;
+        uint flags = (IsExtendedKey(virtualKey) ? ExtendedKey : 0u) | (keyUp ? KeyUp : 0u);
+        return new NativeInput
+        {
+            Type = 1, // INPUT_KEYBOARD
+            Data = new InputData
+            {
+                Keyboard = new KeyboardInput
+                {
+                    VirtualKey = virtualKey,
+                    Scan = (ushort)MapVirtualKey(virtualKey, 0),
+                    Flags = flags
+                }
+            }
+        };
+    }
+
+    private static bool IsExtendedKey(byte vk) =>
+        vk is (>= 0x21 and <= 0x28) or 0x2D or 0x2E or 0x5B or 0x5C or 0xA3 or 0xA5 or (>= 0xAD and <= 0xB3);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

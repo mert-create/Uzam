@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -26,18 +27,34 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UzamPrefs.applyOrientation(this);
         buildUi();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        UzamPrefs.applyOrientation(this);
+    }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        buildUi();
+    }
+
+    private boolean isPortrait() {
+        return getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
     }
 
     private void buildUi() {
         UzamPrefs.Theme theme = UzamPrefs.getTheme(this);
         boolean en = UzamPrefs.isEnglish(this);
+        boolean portrait = isPortrait();
         float d = getResources().getDisplayMetrics().density;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(theme.bg);
-        int basePadH = dp(16, d);
+        int basePadH = dp(portrait ? 12 : 16, d);
         int basePadV = dp(10, d);
         root.setPadding(basePadH, basePadV, basePadH, basePadV);
 
@@ -46,9 +63,11 @@ public final class SettingsActivity extends Activity {
             getWindow().setStatusBarColor(Color.TRANSPARENT);
             getWindow().setNavigationBarColor(Color.TRANSPARENT);
             getWindow().setNavigationBarContrastEnforced(false);
+            getWindow().getDecorView().setSystemUiVisibility(theme.light
+                    ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
-                var safe = insets.getInsets(WindowInsets.Type.statusBars()
-                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.tappableElement());
+                var safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
                 view.setPadding(basePadH + safe.left, basePadV + safe.top,
                         basePadH + safe.right, basePadV + safe.bottom);
                 return insets;
@@ -94,44 +113,61 @@ public final class SettingsActivity extends Activity {
         divLp.bottomMargin = dp(12, d);
         root.addView(divider, divLp);
 
-        // Scrollable 2x2 Card Grid
+        // Scrollable Responsive Card Grid (1 column in portrait, 2 columns in landscape)
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
 
-        // ROW 1: Görünüm (left) | Touchpad (right)
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout appearanceCard = buildAppearanceCard(theme, en, d);
         LinearLayout touchpadCard = buildTouchpadCard(theme, en, d);
-        var leftLp1 = new LinearLayout.LayoutParams(0, -1, 1);
-        leftLp1.setMarginEnd(dp(6, d));
-        var rightLp1 = new LinearLayout.LayoutParams(0, -1, 1);
-        rightLp1.setMarginStart(dp(6, d));
-        row1.addView(appearanceCard, leftLp1);
-        row1.addView(touchpadCard, rightLp1);
-        var row1Lp = new LinearLayout.LayoutParams(-1, -2);
-        row1Lp.bottomMargin = dp(12, d);
-        grid.addView(row1, row1Lp);
-
-        // ROW 2: Bağlantı (left) | Sesli komut (right)
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout connectionCard = buildConnectionCard(theme, en, d);
         LinearLayout voiceCard = buildVoiceCard(theme, en, d);
-        var leftLp2 = new LinearLayout.LayoutParams(0, -1, 1);
-        leftLp2.setMarginEnd(dp(6, d));
-        var rightLp2 = new LinearLayout.LayoutParams(0, -1, 1);
-        rightLp2.setMarginStart(dp(6, d));
-        row2.addView(connectionCard, leftLp2);
-        row2.addView(voiceCard, rightLp2);
-        grid.addView(row2, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout presentationCard = buildPresentationCard(theme, en, d);
+
+        if (portrait) {
+            LinearLayout[] cards = {appearanceCard, touchpadCard, connectionCard, voiceCard, presentationCard};
+            for (int i = 0; i < cards.length; i++) {
+                var lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = dp(i == cards.length - 1 ? 6 : 10, d);
+                grid.addView(cards[i], lp);
+            }
+        } else {
+            // ROW 1: Görünüm (left) | Touchpad (right)
+            LinearLayout row1 = new LinearLayout(this);
+            row1.setOrientation(LinearLayout.HORIZONTAL);
+            var leftLp1 = new LinearLayout.LayoutParams(0, -1, 1);
+            leftLp1.setMarginEnd(dp(6, d));
+            var rightLp1 = new LinearLayout.LayoutParams(0, -1, 1);
+            rightLp1.setMarginStart(dp(6, d));
+            row1.addView(appearanceCard, leftLp1);
+            row1.addView(touchpadCard, rightLp1);
+            var row1Lp = new LinearLayout.LayoutParams(-1, -2);
+            row1Lp.bottomMargin = dp(12, d);
+            grid.addView(row1, row1Lp);
+
+            // ROW 2: Bağlantı (left) | Sesli komut (right)
+            LinearLayout row2 = new LinearLayout(this);
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            var leftLp2 = new LinearLayout.LayoutParams(0, -1, 1);
+            leftLp2.setMarginEnd(dp(6, d));
+            var rightLp2 = new LinearLayout.LayoutParams(0, -1, 1);
+            rightLp2.setMarginStart(dp(6, d));
+            row2.addView(connectionCard, leftLp2);
+            row2.addView(voiceCard, rightLp2);
+            var row2Lp = new LinearLayout.LayoutParams(-1, -2);
+            row2Lp.bottomMargin = dp(12, d);
+            grid.addView(row2, row2Lp);
+
+            // ROW 3: Sunum (Presentation settings)
+            grid.addView(presentationCard, new LinearLayout.LayoutParams(-1, -2));
+        }
 
         scroll.addView(grid, new LinearLayout.LayoutParams(-1, -2));
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
         setContentView(root);
+        if (Build.VERSION.SDK_INT >= 30) root.requestApplyInsets();
     }
 
     private LinearLayout makeCard(UzamPrefs.Theme theme, String heading, float d) {
@@ -204,6 +240,42 @@ public final class SettingsActivity extends Activity {
                 en ? "Keep shortcuts open when Uzam starts." : "Uzam açıldığında kısayol panelini açık tut.",
                 UzamPrefs.getShowShortcutsOnStart(this),
                 checked -> UzamPrefs.setShowShortcutsOnStart(this, checked),
+                d));
+
+        // Toggle: Auto-rotate screen
+        boolean autoRotate = UzamPrefs.isAutoRotateEnabled(this);
+        boolean lockedPortrait = UzamPrefs.isLockedPortrait(this);
+        String rotateSub = autoRotate
+                ? (en ? "Rotate screens automatically with device." : "Ekranı telefonun yönüne göre otomatik döndür.")
+                : (lockedPortrait
+                        ? (en ? "Off · Locked to portrait." : "Kapalı · Dikey moda kilitli.")
+                        : (en ? "Off · Locked to landscape." : "Kapalı · Yatay moda kilitli."));
+        card.addView(makeSubDivider(theme, d));
+        card.addView(makeSwitchRow(
+                theme,
+                en ? "Auto-rotate" : "Otomatik döndür",
+                rotateSub,
+                autoRotate,
+                checked -> {
+                    UzamPrefs.setAutoRotateEnabled(this, checked, isPortrait());
+                    UzamPrefs.applyOrientation(this);
+                    buildUi();
+                },
+                d));
+
+        // Divider + Back / Forward button behavior
+        boolean ytSeek = UzamPrefs.isYouTubeSeekBackForwardEnabled(this);
+        card.addView(makeSubDivider(theme, d));
+        card.addView(makeValueRow(
+                theme,
+                en ? "Back / Forward buttons" : "İleri / Geri butonları",
+                ytSeek
+                        ? (en ? "5s seek on YouTube, normal elsewhere." : "YouTube’da 5 sn ileri/geri, diğer alanlarda normal.")
+                        : (en ? "Same Back/Forward action everywhere." : "Tüm alanlarda aynı Geri/İleri işlemi."),
+                ytSeek
+                        ? (en ? "YouTube 5s" : "YouTube 5 sn")
+                        : (en ? "Standard" : "Standart"),
+                () -> showBackForwardModeDialog(en),
                 d));
 
         // Divider + App Language row (TR / EN)
@@ -337,8 +409,26 @@ public final class SettingsActivity extends Activity {
     }
 
     private LinearLayout buildVoiceCard(UzamPrefs.Theme theme, boolean en, float d) {
-        LinearLayout card = makeCard(theme, en ? "Voice command" : "Sesli komut", d);
+        LinearLayout card = makeCard(theme, en ? "Voice command & Jarvis" : "Sesli komut & Jarvis", d);
 
+        card.addView(makeSwitchRow(
+                theme,
+                en ? "Voice command" : "Sesli komut",
+                en ? "Show voice command button on home screen." : "Ana ekranda sesli komut butonunu göster.",
+                UzamPrefs.isVoiceCommandEnabled(this),
+                checked -> UzamPrefs.setVoiceCommandEnabled(this, checked),
+                d));
+
+        card.addView(makeSubDivider(theme, d));
+        card.addView(makeSwitchRow(
+                theme,
+                "Jarvis",
+                en ? "Show Jarvis button and wake word on home screen." : "Ana ekranda Jarvis butonunu ve sesli uyandırmayı göster.",
+                UzamPrefs.isJarvisFeatureEnabled(this),
+                checked -> UzamPrefs.setJarvisFeatureEnabled(this, checked),
+                d));
+
+        card.addView(makeSubDivider(theme, d));
         String speechLang = UzamPrefs.getSpeechLang(this);
         String speechDisplay = "en-US".equals(speechLang)
                 ? "English (US)"
@@ -370,6 +460,19 @@ public final class SettingsActivity extends Activity {
                 () -> showSideKeyGuide(en),
                 d));
 
+        return card;
+    }
+
+    private LinearLayout buildPresentationCard(UzamPrefs.Theme theme, boolean en, float d) {
+        LinearLayout card = makeCard(theme, en ? "Presentation" : "Sunum", d);
+        card.addView(makeSwitchRow(
+                theme,
+                en ? "Swap volume keys" : "Ses tuşlarını yer değiştir",
+                en ? "Off: Vol Down = Next, Vol Up = Prev · On: Vol Up = Next, Vol Down = Prev."
+                        : "Kapalı: Ses kıs = İleri, Ses aç = Geri · Açık: Ses aç = İleri, Ses kıs = Geri.",
+                UzamPrefs.isPresentationVolumeSwapped(this),
+                checked -> UzamPrefs.setPresentationVolumeSwapped(this, checked),
+                d));
         return card;
     }
 
@@ -476,11 +579,12 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(en ? "Close" : "Kapat", null)
                 .create();
 
+        boolean portrait = isPortrait();
         for (UzamPrefs.Theme candidate : UzamPrefs.THEMES) {
             boolean selected = candidate.id.equals(active.id);
             LinearLayout item = new LinearLayout(this);
-            item.setOrientation(LinearLayout.HORIZONTAL);
-            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setOrientation(portrait ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+            if (!portrait) item.setGravity(Gravity.CENTER_VERTICAL);
             GradientDrawable pill = new GradientDrawable();
             pill.setColor(candidate.bg);
             pill.setCornerRadius(14 * d);
@@ -494,7 +598,6 @@ public final class SettingsActivity extends Activity {
             name.setTextColor(candidate.text);
             name.setTextSize(13.5f);
             name.setTypeface(null, Typeface.BOLD);
-            item.addView(name, new LinearLayout.LayoutParams(dp(116, d), -2));
 
             // Touchpad gradient preview bar
             View gradBar = new View(this);
@@ -502,26 +605,61 @@ public final class SettingsActivity extends Activity {
                     GradientDrawable.Orientation.LEFT_RIGHT, new int[] {candidate.padStart, candidate.padEnd});
             gb.setCornerRadius(8 * d);
             gradBar.setBackground(gb);
-            var gbLp = new LinearLayout.LayoutParams(0, dp(30, d), 1);
-            gbLp.setMarginStart(dp(6, d));
-            gbLp.setMarginEnd(dp(6, d));
-            item.addView(gradBar, gbLp);
 
-            // Mini button previews ("Klavye" + "Bağlantı")
-            for (String chipLabel : new String[] {en ? "Keys" : "Klavye", en ? "Link" : "Bağlantı"}) {
-                TextView chip = new TextView(this);
-                chip.setText(chipLabel);
-                chip.setTextColor(candidate.text);
-                chip.setTextSize(10.5f);
-                chip.setGravity(Gravity.CENTER);
-                GradientDrawable cb = new GradientDrawable();
-                cb.setColor(candidate.button);
-                cb.setCornerRadius(8 * d);
-                chip.setBackground(cb);
-                chip.setPadding(dp(8, d), dp(6, d), dp(8, d), dp(6, d));
-                var cLp = new LinearLayout.LayoutParams(-2, dp(30, d));
-                cLp.setMarginStart(dp(4, d));
-                item.addView(chip, cLp);
+            if (portrait) {
+                LinearLayout topRow = new LinearLayout(this);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+                topRow.addView(name, new LinearLayout.LayoutParams(dp(106, d), -2));
+                var gbLp = new LinearLayout.LayoutParams(0, dp(26, d), 1);
+                gbLp.setMarginStart(dp(6, d));
+                topRow.addView(gradBar, gbLp);
+                item.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+                LinearLayout chipsRow = new LinearLayout(this);
+                chipsRow.setOrientation(LinearLayout.HORIZONTAL);
+                chipsRow.setGravity(Gravity.END);
+                var chipsLp = new LinearLayout.LayoutParams(-1, -2);
+                chipsLp.topMargin = dp(6, d);
+                for (String chipLabel : new String[] {en ? "Keys" : "Klavye", en ? "Link" : "Bağlantı"}) {
+                    TextView chip = new TextView(this);
+                    chip.setText(chipLabel);
+                    chip.setTextColor(candidate.text);
+                    chip.setTextSize(10.5f);
+                    chip.setGravity(Gravity.CENTER);
+                    GradientDrawable cb = new GradientDrawable();
+                    cb.setColor(candidate.button);
+                    cb.setCornerRadius(8 * d);
+                    chip.setBackground(cb);
+                    chip.setPadding(dp(10, d), dp(4, d), dp(10, d), dp(4, d));
+                    var cLp = new LinearLayout.LayoutParams(-2, dp(26, d));
+                    cLp.setMarginStart(dp(6, d));
+                    chipsRow.addView(chip, cLp);
+                }
+                item.addView(chipsRow, chipsLp);
+            } else {
+                item.addView(name, new LinearLayout.LayoutParams(dp(116, d), -2));
+                var gbLp = new LinearLayout.LayoutParams(0, dp(30, d), 1);
+                gbLp.setMarginStart(dp(6, d));
+                gbLp.setMarginEnd(dp(6, d));
+                item.addView(gradBar, gbLp);
+
+                // Mini button previews ("Klavye" + "Bağlantı")
+                for (String chipLabel : new String[] {en ? "Keys" : "Klavye", en ? "Link" : "Bağlantı"}) {
+                    TextView chip = new TextView(this);
+                    chip.setText(chipLabel);
+                    chip.setTextColor(candidate.text);
+                    chip.setTextSize(10.5f);
+                    chip.setGravity(Gravity.CENTER);
+                    GradientDrawable cb = new GradientDrawable();
+                    cb.setColor(candidate.button);
+                    cb.setCornerRadius(8 * d);
+                    chip.setBackground(cb);
+                    chip.setPadding(dp(8, d), dp(6, d), dp(8, d), dp(6, d));
+                    var cLp = new LinearLayout.LayoutParams(-2, dp(30, d));
+                    cLp.setMarginStart(dp(4, d));
+                    item.addView(chip, cLp);
+                }
             }
 
             item.setOnClickListener(v -> {
@@ -536,6 +674,28 @@ public final class SettingsActivity extends Activity {
 
         scroll.addView(list);
         dialog.show();
+    }
+
+    private void showBackForwardModeDialog(boolean en) {
+        String[] labels = en
+                ? new String[] {
+                        "1) YouTube: 5s forward/back (normal elsewhere)",
+                        "2) Same action in all apps (Back / Forward)"
+                }
+                : new String[] {
+                        "1) YouTube’da 5 sn ileri/geri (diğer alanlarda normal)",
+                        "2) Tüm alanlarda aynı işlem (Geri / İleri)"
+                };
+        int checked = UzamPrefs.isYouTubeSeekBackForwardEnabled(this) ? 0 : 1;
+        new AlertDialog.Builder(this)
+                .setTitle(en ? "Back / Forward buttons" : "İleri / Geri butonları")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    UzamPrefs.setYouTubeSeekBackForwardEnabled(this, which == 0);
+                    dialog.dismiss();
+                    buildUi();
+                })
+                .setNegativeButton(en ? "Cancel" : "İptal", null)
+                .show();
     }
 
     private void showAppLanguageDialog(boolean en) {
@@ -597,9 +757,12 @@ public final class SettingsActivity extends Activity {
         guide.setTextColor(theme.light ? 0xff444444 : 0xffcfd8eb);
         panel.addView(guide);
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+
         new AlertDialog.Builder(this)
                 .setTitle(en ? "Touch gestures" : "Dokunma hareketleri")
-                .setView(panel)
+                .setView(scroll)
                 .setPositiveButton(en ? "OK" : "Tamam", null)
                 .show();
     }
